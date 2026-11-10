@@ -31,6 +31,7 @@ enum Message {
     M_CHECKPOINT // worker pushing a new state file capture to scheduler
 };
 
+
 enum StopReason {
     STOP_NONE, // Default unset state when job finishes on its own
     STOP_CANCEL, // User requested termination via cancel
