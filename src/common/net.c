@@ -86,7 +86,7 @@ void connection_text(Connection *c, uint32_t type, const char *s){
 }
 
 void connection_flush(Connection *c){
-    size_t budget = 1024*1024;
+    size_t budget = 1024*1024; // 1MB we send max, per flush call so the single threaded server can service others
     while(!c->failed && c->sent < c->output.len && budget){
         size_t n = c->output.len-c->sent; // pending to be sent
         if(n > budget){
@@ -108,5 +108,59 @@ void connection_flush(Connection *c){
     }
     if(c->sent == c->output.len){
         c->output.len = c->sent = 0;
+    }
+}
+
+// recieve the bytes from kernels buffer and append them to
+void connection_read(Connection *c, MessageHandler handler, void *context){
+    unsigned char chunk[65536];
+    size_t budget = 1024*1024; // 1MB we send max, per read call so the single threaded server can service others
+    while(!c->failed && budget){
+        ssize_t n = recv(c->fd, chunk, sizeof(chunk), 0);
+        if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)){ // Kernel recieve buffer fully drained, stop
+            break;
+        }
+        if(n < 0 && errno == EINTR){ // Signal interrupt, no error, retry
+            continue;
+        }
+        if(n <= 0){ // Peer closed connection, EOF
+            c->failed = true;
+            break;
+        }
+        // Succesful read   
+        if(c->input.len + (size_t)n > MAX_FRAME + 8u) {
+            c->failed = true;
+            break;
+        }
+        buffer_append(&c->input, chunk, n);
+        budget -= n;
+        // Parse promptly so a stream of short frames never fills the receive cap
+        size_t used = 0; // how many bytes from output have been delivered to handler
+        while(c->input.len - used >= 8){
+            Buffer header = {.data = c->input.data + used, .len = 8}; // temp 8 byte slice to inspect the header
+            uint32_t size = get_u32(&header), type = get_u32(&header);
+            if(size > MAX_FRAME){
+                c->failed = true;
+                break;
+            }
+            if(c->input.len - used < 8u + size){
+                break; // incomplete payload
+            }
+            Buffer payload = {.data = c->input.data + used + 8, .len = size}; // hand the payload to handler
+            handler(context, type, &payload);
+            used += 8u + size;
+            if(payload.bad || !buffer_done(&payload)){
+                c->failed = true;
+                break;
+            }
+            if(c->failed){
+                break;
+            }
+        }
+        // Once no more messages can be extracted, shift the window by used
+        if(used){
+            memmove(c->input.data, c->input.data + used, c->input.len - used);
+            c->input.len -= used;
+        }
     }
 }
