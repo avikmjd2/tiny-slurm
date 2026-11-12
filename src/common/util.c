@@ -8,6 +8,11 @@
 #include <limits.h>
 #include <ctype.h>
 #include <string.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/stat.h>
 
 double monotime()
 {
@@ -141,3 +146,51 @@ int split_command(char *s, char **words, int max_words)
     return count;
 }
 
+static bool read_file_flags(const char* path, Buffer* out, size_t limit, int flags)
+{
+    //O_NONBLOCK opening a fifo must not hang the worker, SISERG beloiw rejects it 
+    int  fd = open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|flags);
+    if(fd<0) return false;
+
+    struct stat st;
+    if(fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > limit)
+    {
+        close(fd);
+        return false;
+    }
+    unsigned char chunk[65536];
+    bool ok = true;
+
+    for(;;)
+    {
+        ssize_t n = read(fd,chunk,sizeof(chunk));
+        if (n < 0 && errno == EINTR)
+        continue;
+        if (n < 0) 
+        {
+             ok = false; 
+             break; 
+        }
+        if (n == 0)
+        break;
+        if ((size_t)n > limit - out->len) 
+        { 
+            ok = false; 
+            break; 
+        }
+
+        buffer_append(out,chunk,n);
+    }
+    close(fd);
+    return ok;
+
+}
+
+bool read_file(const char *path, Buffer *out, size_t limit)     
+{ 
+    return read_file_flags(path, out, limit, 0); 
+}
+bool read_job_file(const char *path, Buffer *out, size_t limit) 
+{ 
+    return read_file_flags(path, out, limit, O_NOFOLLOW); 
+}
