@@ -26,4 +26,8 @@ void connection_text(Connection *c, uint32_t type, const char *text);
 void connection_read(Connection *c, MessageHandler handler, void *context);
 void connection_flush(Connection *c);
 
+int set_nonblocking(int fd);
+int tcp_listen(int port);
+int tcp_accept(int listener);
+
 #endif
