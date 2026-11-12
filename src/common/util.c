@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include <stdbool.h>
 #include <limits.h>
+#include <ctype.h>
+#include <string.h>
 
 double monotime()
 {
@@ -83,3 +85,59 @@ bool positive_int(const char *s, int *out)
     *out = n;
     return true;
 }
+
+bool username_valid(const char *s)
+{
+    size_t n = strlen(s);
+    if (n<1 || n>31)
+    return false;
+    for (; *s; s++)
+    {
+        bool ok = (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+                  (*s >= '0' && *s <= '9') || *s == '_' || *s == '-' || *s == '.';
+        if (!ok)
+        return false;
+    }
+    return true;
+}
+
+int split_command(char *s, char **words, int max_words)
+{
+    int count = 0;
+    char *read = s, *write = s;
+    while (*read)
+    {
+        while (isspace((unsigned char)*read)) read++;
+        if (!*read) break;
+
+        if (count == max_words) return -1;
+
+        words[count++] = write;
+        char quote = 0;
+        while (*read)
+        {
+            char c = *read++;
+            if (quote)
+            {
+                if (c == quote)
+                    quote = 0;
+                else if (c == '\\' && quote == '"' && *read)
+                    *write++ = *read++;
+                else
+                    *write++ = c;
+            }
+            else if (c == '\'' || c == '"') quote = c;
+
+            else if (isspace((unsigned char)c)) break;
+
+            else if (c == '\\' && *read) *write++ = *read++;
+
+            else *write++ = c;
+        }
+        if (quote)
+         return -1;
+        *write++ = 0;
+    }
+    return count;
+}
+
