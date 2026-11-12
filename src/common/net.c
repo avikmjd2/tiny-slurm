@@ -1,4 +1,5 @@
 #include "common/net.h"
+#include "common/util.h"
 #include "common/protocol.h"
 #include <stdio.h>
 #include <stdlib.h>
