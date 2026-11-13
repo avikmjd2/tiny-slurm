@@ -138,4 +138,11 @@ struct Scheduler{
     Artifact *artifacts;
 };
 
-#endif 
+const char *job_state_name(JobState state);
+const char *worker_state_name(WorkerState state);
+bool job_terminal(const Job *j);
+Job *find_job(Scheduler *s, int id);
+size_t queued_count(Scheduler *s);
+void worker_usage(Scheduler *s, Worker *w, int *cores, int *ram, int *gpu, int *jobs);
+
+#endif
