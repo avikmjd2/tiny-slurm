@@ -1,0 +1,141 @@
+#ifndef SCHEDULER_H
+#define SCHEDULER_H
+
+#include "common/net.h" // Connection, Buffer
+#include "common/protocol.h" // enum StopReason and constants
+#include "common/util.h" // log_line and monotime
+
+// Job state machines
+typedef enum{
+    QUEUED,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+    CANCELLED,
+    WAITING,
+    LOST,
+    FAILED_PERMANENT
+} JobState;
+
+// Worker state machines
+typedef enum{
+    ALIVE,
+    SUSPECTED,
+    DEAD,
+    DRAINING
+} WorkerState;
+
+// These point to each other, so forward typedef them
+typedef struct Peer Peer; // scheduler’s record of one open TCP connection, client or a worker
+typedef struct Worker Worker;
+typedef struct Job Job;
+typedef struct Scheduler Scheduler;
+
+// One executable held in schedulers memory
+// Its content addressed, reuse an existing artifact if hash matches
+typedef struct Artifact{
+    char hash[65]; // SHA-256 hash of 64 hex + NULL
+    Buffer bytes; // file contents
+    struct Artifact *next; // Singly LL node
+} Artifact;
+
+// What the user asked for
+typedef struct{
+    char command[1024]; // path or bare command name
+    int cores, ram, seconds, gpu; // resources requested
+    int priority; // 1 to 3, the original value. Aging doesnt change this, it only changes Job.effective_priority
+    int group; // 0 means no group
+    bool preemptible; // the -preemptible flag
+    int *dependencies; // a heap array of job ids
+    size_t dependency_count;
+    Artifact *artifact; // executable or NULL for PATH commands like ls
+} JobSpec;
+
+struct Job{
+    // Identity
+    int id; // starts at 1, only goes up. Lower ID means, older submission, used in FIFO
+    JobSpec spec; // a copy of request
+    char user[32]; // owners login name, events go to whoever has this name
+    Job *next; // Singly Linked list
+    // Scheduling state
+    JobState state; // Current state of the job
+    double submitted; // when it was created (monotonic time)
+    double queued_at; // reset everytime the hob enters QUEUED, start of the aging clock
+    int effective_priority; // For FIFO its contant 1, for PRIORITY recomputed each pass its priority - (Waited/10) floored at 1
+    int attempts; // fault attempts, starting at 1 (Only a worker death increments it. Preemption, Migration and cache misses dont)
+    int generation; // this prevents races, it increments every time a job is dispatched. Every worker message about a job carries (id, generation) and message_job ignores any whose gen isnt current
+    // So a late result or output chunk can never corrupt the new run
+
+    // Placement and Control
+    Worker *worker; // where it runs or last ran. It stays set after completion so status can show it
+    int migrated_from; // worker ID to avoid on the next placement. Worker ID starts at 1001, so 0 means none
+    int hold_for; // set on preemption victims, its the id of priority 1 job that must start before this victim may be rescheduled
+    int quota_favored_job; // remembers which job this one was last skipped for, so fair share log line is printed once per pair instead of every tick
+    enum StopReason stopping; // a pending stop request (cancel, preempt, migrate). The scheduler requests and the worker reports. if the worker dies mid stop, rescue_jobs reads this to decide what to do
+    
+    // Results
+    char diagnosis[512]; // plain language failure reason
+    Buffer output; // Sliding window of last 64 KB of output
+    Buffer checkpoint; // latest checkpoint blob
+    unsigned checkpoint_number; // counts across the jobs whole life, all attempts
+    double checkpoint_at; // arrival time, used for age in status
+
+    // Telemetry
+    uint64_t ram, peak_ram, faults, cpu_ms;
+    int pid;
+};
+
+struct Worker{
+    int id, cores, ram, gpu; // adtvertised totals
+    WorkerState state; // 4 possible states
+    bool draining; // a stick flag, a draining wworker that goes into suspected must recover to draining not alive
+    bool departed; // finished draining and disconnected 
+    double heartbeat_at; // monotonic time of last valid heartbeat
+    double cpu; // load percent from last heartbeat
+    unsigned char *hashes; // Cache view, one flat allocation of consecutive
+    size_t hash_count;
+    Peer *peer; // live connection or null after a disconnect
+    Worker *next; // workers are prepended, so list is newest first
+};
+
+// A recurring job template, not a job
+// it remembers run this job every N seconds and the scheduler stamps out a fresh ordinary job from it each time its due 
+typedef struct Cron{
+    int id; // template ID
+    int interval; // second between copies
+    int runs; // how many copies have been injected so far
+    bool cancelled; // template still stays in lost
+    double due; // absolute monotonic time of next injection
+    char user[32]; // owner, copied into every spawned job so events go to right person
+    JobSpec spec; // full jobspec, every copy gets this same spec
+    struct Cron *next; // SLL
+} Cron;
+
+// One TCP connection
+struct Peer{
+    Connection connection; // fd, input output buffers and failed flag
+    Scheduler *scheduler;
+    int role; // 0: handshake, 1: client, 2: worker
+    char user[32]; // client login name
+    int following; // job ID being followed with logs -f or 0. One job per connection
+    double connected_at; // for the 10s handshake timeout
+    Worker *worker; // set only for role 2
+    Peer *next; // SLL
+};
+
+// Whole system state
+struct Scheduler{
+    int listener, discovery, port; // TCP and UDP socket fds, port is TCP port, sent in discovery replies
+    bool priority; // true for priority, false for FIFO
+    int next_job; // starts at 1
+    int next_worker; // starts at 1001
+    int next_cron; // starts at 1
+    Job *jobs, *last_job; // head and tail of job list in submission order, tail pointer makes append O(1)
+    // Pointer to other lists
+    Worker *workers;
+    Peer *peers;
+    Cron *crons;
+    Artifact *artifacts;
+};
+
+#endif 
