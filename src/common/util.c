@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <sys/stat.h>
 
+#define REMOVE_DEPTH_LIMIT 128
+
 double monotime()
 {
     struct timespec ts;
@@ -194,3 +196,162 @@ bool read_job_file(const char *path, Buffer *out, size_t limit)
 { 
     return read_file_flags(path, out, limit, O_NOFOLLOW); 
 }
+
+bool write_file(const char *path, const void *data, size_t n, mode_t mode)
+{
+    int fd = open(path, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,mode);
+    if (fd < 0)
+    return false;
+    const unsigned char *p = data;
+
+    bool ok = true;
+    while(n)
+    {
+        ssize_t done = write(fd,p,n);
+        if(done<0 && errno == EINTR)
+        continue;
+
+        if(done<=0)
+        {
+            ok=false;
+            break;
+        }
+        p+=done;
+        n-=done;
+    }
+
+    if(fchmod(fd,mode)) //open()'s mode is reduced by umask; this sets it exactly
+    ok=false;
+
+    if(close(fd))
+    ok=false;
+
+    return ok;
+
+}
+
+bool copy_file(const char* src, const char* dst, mode_t mode)
+{
+    int in = open(src,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
+    if(in<0)
+    return false;
+
+    struct stat st;
+    if(fstat(in,&st) || !S_ISREG(st.st_mode))
+    {
+        close(in);
+        return false;
+    }
+
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode);
+    if (out < 0) { close(in); return false; }
+
+    unsigned char chunk[65536];
+    bool ok =true;
+
+    while(ok)
+    {
+        ssize_t n = read(in,chunk,sizeof(chunk));
+        if(n<0 && errno==EINTR) continue;
+
+        if(n<=0)
+        {
+            ok = (n==0);
+            break;
+        }
+        
+        for(ssize_t done=0;done<n;)
+        {
+            ssize_t w = write(out, chunk+done, n-done);
+            if (w < 0 && errno == EINTR)
+            continue;
+            if (w <= 0) 
+            { 
+                ok = false; 
+                break; 
+            }
+            done += w;
+        }
+
+    }
+
+    if(fchmod(out,mode))
+    ok = false;
+
+    if(close(out))
+    ok=false;
+    
+    close(in);
+    if(!ok)
+    unlink(dst); //never leave a truncated executable 
+
+    return ok;
+}
+
+
+static bool remove_children(int dirfd, int depth);
+
+static bool remove_entry(int parent, const char *name, int depth)
+{
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW))
+    return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode))
+    return unlinkat(parent, name, 0) == 0 || errno == ENOENT;   // files and symlinks, never followed
+    if (depth >= REMOVE_DEPTH_LIMIT)
+    return false;
+
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    //fchmodat follows symlinks. Only reached on EACCES, which root never gets; in non-root dev mode the job runs as the same user, so there is nothing to escalate.
+    if (fd < 0 && errno == EACCES && fchmodat(parent, name, 0700, 0) == 0)
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+    return false;
+    fchmod(fd, 0700);
+    bool ok = remove_children(fd, depth+1);   
+
+    if (unlinkat(parent, name, AT_REMOVEDIR) != 0 && errno != ENOENT)
+    ok = false;
+    return ok;
+}
+
+static bool remove_children(int dirfd, int depth)
+{
+    DIR *dir = fdopendir(dirfd); //takes ownership of dirfd 
+    if (!dir)
+    {
+        close(dirfd);
+        return false;
+    }
+    bool ok = true;
+    struct dirent *e;
+    while ((e = readdir(dir)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+            if (!remove_entry(dirfd, e->d_name, depth))
+                ok = false;
+    closedir(dir);
+    return ok;
+}
+
+bool remove_tree(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st))
+        return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode))
+        return unlink(path) == 0 || errno == ENOENT;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    // chmod follows symlinks: same non-root-only caveat as in remove_entry.
+    if (fd < 0 && errno == EACCES && chmod(path, 0700) == 0)
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    if (fd < 0)
+    return false;
+    
+    fchmod(fd, 0700);
+    bool ok = remove_children(fd, 0);
+    if (rmdir(path) != 0 && errno != ENOENT)
+        ok = false;
+    return ok;
+}
+
