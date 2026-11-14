@@ -1,0 +1,133 @@
+#include "common/net.h"
+#include "common/protocol.h"
+#include "common/util.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <poll.h>
+#include <errno.h>
+
+typedef struct {
+    Connection connection; // information about the connection like socket number and so on
+    char user[32]; // username
+    char fallback_ip[256]; 
+    
+    // discovery and fallback connection ports
+    int discovery_port;
+    int fallback_port;
+    
+    // login, log following, terminal and exit flags
+    bool logged_in, following, interactive, quit;
+
+    // time of the last scheduler message
+    double last_received;
+} Client;
+
+// flags that can be set safely by the signal handler
+static volatile sig_atomic_t interrupted, terminated;
+
+static void on_signal(int number) {
+    // ctrl+c sets the interrupt flag
+    if (number == SIGINT)
+        interrupted = 1;
+    // sigterm sets the exit flag
+    else
+        terminated = 1;
+}
+
+static void prompt(Client *c) {
+    // only show the prompt in a terminal when not following logs
+    if (!c->following && c->interactive) {
+        fputs("client> ", stdout);
+        fflush(stdout);
+    }
+}
+
+static bool
+parse_options(Client *c, int argc, char **argv, char *initial_user, size_t user_capacity) {
+    // skip the program name starting from argv[1]
+    int i = 1;
+
+    // bit masks: 1 for -user, 2 for -discovery-port
+    unsigned seen = 0;
+
+    // is there an optional scheduler address before the flags
+    if (i < argc && argv[i][0] != '-') {
+
+        // check address length and require a port from 1 to 65535
+        if (i + 1 >= argc || strlen(argv[i]) >= sizeof(c->fallback_ip) ||
+            !positive_int(argv[i + 1], &c->fallback_port) || c->fallback_port > 65535)
+            return false;
+    
+        // save the fallback address
+        snprintf(c->fallback_ip, sizeof(c->fallback_ip), "%s", argv[i]);
+        // skip the address and port
+        i += 2;
+    }
+    // each option takes one value
+    for (; i < argc; i += 2) {
+        // reject a missing value
+        if (i + 1 >= argc)
+            return false;
+        // match -user and reject duplicates
+        if (!strcmp(argv[i], "-user") && !(seen & 1)) {
+            
+            // save the username for validation later
+            snprintf(initial_user, user_capacity, "%s", argv[i + 1]);
+            
+            // mark -user as used using bitmaksing
+            seen |= 1;
+
+        } else if (!strcmp(argv[i], "-discovery-port") && !(seen & 2)) {
+            // check the discovery port range
+            if (!positive_int(argv[i + 1], &c->discovery_port) || c->discovery_port > 65535)
+                return false;
+            seen |= 2;
+    
+        // reject unknown or repeated options
+        } else
+            return false;
+    }
+
+    // all arguments are valid
+    return true;
+}
+
+int main(int argc, char **argv) {
+
+    // no socket yet, default discovery port, other fields zeroed
+    Client c = {.connection.fd = -1, .discovery_port = DEFAULT_DISCOVERY_PORT};
+    
+    // empty means no username supplied yet
+    char initial_user[16384] = "";
+    
+    // show usage if the arguments are invalid
+    if (!parse_options(&c, argc, argv, initial_user, sizeof(initial_user))) {
+        fprintf(stderr,
+                "Usage: ./client [<scheduler_ip> <scheduler_port>] [-user <username>] "
+                "[-discovery-port <port>]\n");
+        return 1;
+    }
+    // check if stdin is a terminal
+    c.interactive = isatty(STDIN_FILENO);
+    
+    // ignore broken-pipe signals so write errors can be handled
+    signal(SIGPIPE, SIG_IGN);
+    
+    // call on_signal when ctrl+c sends SIGINT
+    signal(SIGINT, on_signal);
+    
+    // call on_signal when SIGTERM arrives
+    signal(SIGTERM, on_signal);
+    
+    // check the supplied username format
+    if (*initial_user && !username_valid(initial_user)) {
+        puts("Invalid username: use 1-31 letters, digits, _, - or .");
+        // clear the invalid username so it can be entered again later
+        initial_user[0] = 0;
+    }
+    // connection and command handling come later
+    return 0;
+}
