@@ -1,4 +1,5 @@
 #include "common/net.h"
+#include "common/util.h"
 #include "common/protocol.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -167,7 +168,7 @@ void connection_read(Connection *c, MessageHandler handler, void *context){
 
 // Create an IPv4 socket, bind it to a local port and make it non blocking
 // Returns sockets fd on success or -1 on failure
-static int bind_socket(int type, int port){ // type for tcp or udp socket 
+static int create_bind_socket(int type, int port){ // type for tcp or udp socket 
 
     int fd = socket(AF_INET, type, 0);
     if(fd < 0){
@@ -206,7 +207,7 @@ static int bind_socket(int type, int port){ // type for tcp or udp socket
 
 // Two functions for full TCP server setup
 int tcp_listen(int port){
-    int fd = bind_socket(SOCK_STREAM, port); // Creates and binds FD
+    int fd = create_bind_socket(SOCK_STREAM, port); // Creates and binds FD
     if(fd >= 0 && listen(fd, 128)){ // queue limit for waiting connections is 128
         close(fd);
         return -1;
@@ -280,4 +281,138 @@ static int connect_tcp(const char *ip, int port) {
     }
 
     return fd;
+}
+
+// Creates and Binds the UDP socket, calls the helper
+// Gets SO_REUSEADDR and SO_REUSEPORT
+int discovery_listen(int port){
+    return create_bind_socket(SOCK_DGRAM, port);
+}
+
+// Reads one datagram and NULL termiantes it, called by scheduler
+// Scheduler is responder (doesnt broadcast on udp, Workers and clients make broadcast)
+void discovery_reply(int fd, int tcp_port){
+    // Fill the message in this string
+    char request[128];
+    
+    // Fill the peers address here
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+
+    ssize_t n = recvfrom(fd, request, sizeof(request) - 1, 0, (struct sockaddr *)&peer, &len);
+    if(n <= 0){
+        return;
+    }
+
+    request[n] = 0;
+    // Ensure starts with our magic
+    if(strcmp(request, DISCOVERY_MAGIC)){
+        return;
+    }
+
+    char response[128];
+    // Send [MAGIC] [Schedulers TCP_PORT], asker learns IP from source address of reply
+    int size = snprintf(response, sizeof(response), "%s %d", DISCOVERY_MAGIC, tcp_port);
+
+    sendto(fd, response, size, 0, (struct sockaddr *)&peer, len);
+}
+
+// Used by both Worker and client
+// tag is for worker or client
+int find_scheduler(const char *tag, int discovery_port, const char *fallback_ip, int fallback_port){
+    // log the request
+    log_line(tag, "Looking for scheduler via UDP discovery (port %d)...", discovery_port);
+
+    // Create a UDP discovery socket
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+    char found_ip[INET_ADDRSTRLEN] = ""; // holds schedulers IP as text when found
+    int found_port = 0; // = 0, means no scheduler found yet, later contains schedulers TCP port when found
+
+    if(fd >= 0){
+        // Set socket options for Broadcast, quick reuse, mutli use
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        #ifdef SO_REUSEPORT
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+        #endif
+        set_nonblocking(fd);
+
+        // bind to an OS selected local port, kept 0
+        // discovery_port is schedulers discovery port not for client/workers
+        struct sockaddr_in local = {.sin_family = AF_INET};
+        bind(fd, (struct sockaddr *)&local, sizeof(local));
+
+        for(int attempt = 0; attempt < 3 && !found_port; attempt++){
+            // Send brodcast to discovery_port of scheduler
+            struct sockaddr_in target = {.sin_family = AF_INET,.sin_port = htons(discovery_port),.sin_addr.s_addr = htonl(INADDR_BROADCAST)};
+
+            // Broadcast to lan and also on localhost
+            sendto(fd, DISCOVERY_MAGIC, strlen(DISCOVERY_MAGIC), 0, (struct sockaddr *)&target, sizeof(target));
+
+            target.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Change destination IP to local host, keeping same discovery port for testing
+            sendto(fd, DISCOVERY_MAGIC, strlen(DISCOVERY_MAGIC), 0, (struct sockaddr *)&target, sizeof(target));
+
+            // Wait up to two seconds for a valid reply
+            double deadline = monotime() + 2;
+            while(monotime() < deadline){
+
+                struct pollfd p = {.fd = fd, .events = POLLIN};
+
+                int ms = (int)((deadline - monotime()) * 1000);
+                if(ms < 1){
+                    ms = 1;
+                }
+
+                int rc = poll(&p, 1, ms);
+                if (rc < 0 && errno == EINTR){ // Signal interrupt to, retry
+                    continue;
+                }
+                if(rc <= 0){ // Error, make another attempt
+                    break;
+                }
+                // recieved reply branch
+                char answer[128], magic[64];
+                int port = 0;
+
+                // store the senders address here
+                struct sockaddr_in source;
+                socklen_t n = sizeof(source);
+                ssize_t size = recvfrom(fd, answer, sizeof(answer) - 1, 0, (struct sockaddr *)&source, &n);
+
+                if(size <= 0){
+                    continue;
+                }
+
+                answer[size] = 0; // Null terminate
+
+                if(sscanf(answer, "%63s %d", magic, &port) == 2 && !strcmp(magic, DISCOVERY_MAGIC) && port > 0 && port <= 65535){
+                    inet_ntop(AF_INET, &source.sin_addr, found_ip, sizeof(found_ip)); // write IP in presentable language from network binary
+                    found_port = port; // Schedulers TCP port found
+                    break;
+                }
+            }
+        }
+        close(fd);
+    }
+    const char *ip = found_ip;
+    int port = found_port;
+    if(found_port){
+        log_line(tag, "Scheduler found at %s:%d.", ip, port);
+    }
+    else if(fallback_ip && *fallback_ip){
+        ip = fallback_ip;
+        port = fallback_port;
+        log_line(tag, "No discovery reply, using fallback %s:%d.", ip, port);
+    }else{
+        log_line(tag, "ERROR: Discovery failed after 3 attempts; no fallback address.");
+        return -1;
+    }
+    log_line(tag, "Connecting to scheduler at %s:%d...", ip, port);
+    int connection = connect_tcp(ip, port);
+    if(connection < 0){
+        log_line(tag, "ERROR: Cannot connect to %s:%d.", ip, port);
+    }
+    return connection;
 }
