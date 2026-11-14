@@ -95,6 +95,47 @@ parse_options(Client *c, int argc, char **argv, char *initial_user, size_t user_
     return true;
 }
 
+// read only the username line so piped commands stay on stdin
+static bool read_username(char *out, size_t capacity) {
+
+    // number of characters stored and whether the line is too long
+    size_t n = 0;
+    bool overflow = false;
+    for (;;) {
+        char ch;
+        // read one character so nothing after the newline gets consumed
+        ssize_t got = read(STDIN_FILENO, &ch, 1);
+        // retry after a signal unless sigterm asked us to exit
+        if (got < 0 && errno == EINTR) {
+            if (terminated)
+                return false;
+            continue;
+        }
+        // stop if stdin closes or reading fails
+        if (got <= 0)
+            return false;
+        // newline marks the end of the username
+        if (ch == '\n')
+            break;
+        // leave space for the null terminator
+        if (n + 1 < capacity)
+            out[n++] = ch;
+        else
+            // keep reading the rest of the line even when it does not fit
+            overflow = true;
+    }
+    // remove the carriage return from windows-style line endings
+    if (n && out[n - 1] == '\r')
+        n--;
+    // terminate the username string
+    out[n] = 0;
+    // clear an oversized username so validation rejects it
+    if (overflow)
+        out[0] = 0;
+    // the whole line was read
+    return true;
+}
+
 int main(int argc, char **argv) {
 
     // no socket yet, default discovery port, other fields zeroed
@@ -128,6 +169,7 @@ int main(int argc, char **argv) {
         // clear the invalid username so it can be entered again later
         initial_user[0] = 0;
     }
+
     // connection and command handling come later
     return 0;
 }
