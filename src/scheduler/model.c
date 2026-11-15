@@ -59,3 +59,123 @@ void worker_usage(Scheduler *s, Worker *w, int *cores, int *ram, int *gpu, int *
         (*jobs)++;
     }
 }
+
+// Changes one jobs state and performs associated logging and notifications
+void job_transition(Scheduler *s, Job *j, JobState state, const char *reason){
+    JobState old = j->state;
+    j->state = state;
+
+    // Whenever job enters QUEUED, restart its queue_wait clock, this timestamp used by scheduler for aging, so a requeued job starts a fresh waiting period
+    if(state == QUEUED){
+        j->queued_at = monotime();
+    }
+
+    // Log event
+    // Print the transition in the scheduler termianl including job id, old/new states, owner and reason
+    log_line("SCHEDULER","Job %d %s -> %s (user %s; %s)",j->id,job_state_name(old),job_state_name(state),j->user,reason);
+
+    // helper to send an event to the client sessions belonging to this job’s owner 
+    owner_event(s, j, "Job %d %s -> %s. %s", j->id, job_state_name(old), job_state_name(state), reason); // Will be defined later
+
+    if(job_terminal(j)){ // if new state is terminal, stuck here and done
+        end_followers(s, j); // Tell helper to end livve log following and send its footer
+    }
+}
+
+// Changes a workers state and warns clients whose running jobs are affected
+void worker_transition(Scheduler *s, Worker *w, WorkerState state, const char *reason){
+    // if worker already has that state do nothing, prevents repeated logs for same state
+    if(w->state == state){
+        return;
+    }
+
+    // Log the transition and update the state
+    log_line("SCHEDULER","Worker %d %s -> %s (%s)",w->id,worker_state_name(w->state),worker_state_name(state),reason);
+    w->state = state;
+
+    // Visit every connected peer
+    for(Peer *p = s->peers; p != NULL; p = p->next){
+        if(p->role != 1){ // if not client skip
+            continue;
+        }
+        // for each client scan their jobs and check 
+        for(Job *j = s->jobs; j != NULL; j = j->next){
+            // job Running, runs on this worker, clients user name mastches the jobs owner
+            if(j->state == RUNNING && j->worker == w && !strcmp(j->user, p->user)){
+                // format a warning and queue it to client
+                char text[256];
+                snprintf(text,sizeof(text),"WARNING: Worker %d %s (%s).",w->id,worker_state_name(state),reason);
+                connection_text(&p->connection, M_EVENT, text);
+                break; // each client recieves only one warning even if they have multiple jobs on this same worker
+            }
+        }
+    }
+}
+
+// Given the jobspec, creates a Job
+Job *create_job(Scheduler *s, const JobSpec *spec, const char *user){
+    Job *j = xcalloc(1, sizeof(*j)); // Calloc with error handling
+    j->id = s->next_job++; // assign job id
+    j->spec = *spec; // spec
+
+    if(spec->dependency_count){
+        j->spec.dependencies = xcalloc(spec->dependency_count, sizeof(int)); // allocate the array for job ids of jobs to be done before this
+        memcpy(j->spec.dependencies, spec->dependencies, spec->dependency_count * sizeof(int));
+    }
+
+    // Copy client name as username, note: Owner is username based, not connection based
+    snprintf(j->user, sizeof(j->user), "%s", user);
+    j->state = spec->dependency_count ? WAITING : QUEUED; // if it has dependencies, then go to waiting, else enter the queue
+    j->submitted = monotime(); // when job was created
+    j->queued_at = monotime(); // Wont use while waiting, later when queued then reset
+    j->attempts = 1;
+
+    // Add to the job list (Linked list)
+    if(s->last_job){
+        s->last_job->next = j;
+    }else{
+        s->jobs = j;
+    }
+
+    // Update the last job
+    s->last_job = j;
+    log_line("SCHEDULER", "Job %d SUBMITTED by %s -> %s", j->id, user, job_state_name(j->state));
+
+    return j;
+}
+
+void scheduler_cleanup(Scheduler *s){
+    // traverse LL and free
+    while(s->peers){
+        Peer *p = s->peers;
+        s->peers = p->next;
+        connection_close(&p->connection);
+        free(p);
+    }
+    while(s->workers){
+        Worker *w = s->workers;
+        s->workers = w->next;
+        free(w->hashes);
+        free(w);
+    }
+    while(s->jobs){
+        Job *j = s->jobs;
+        s->jobs = j->next;
+        free(j->spec.dependencies);
+        buffer_free(&j->output);
+        buffer_free(&j->checkpoint);
+        free(j);
+    }
+    while(s->crons){
+        Cron *c = s->crons;
+        s->crons = c->next;
+        free(c->spec.dependencies);
+        free(c);
+    }
+    while(s->artifacts){
+        Artifact *a = s->artifacts;
+        s->artifacts = a->next;
+        buffer_free(&a->bytes);
+        free(a);
+    }
+}
