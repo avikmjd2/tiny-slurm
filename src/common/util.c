@@ -14,6 +14,11 @@
 #include <stdint.h>
 #include <sys/stat.h>
 
+#ifdef __APPLE__
+    #include <sys/sysctl.h>
+#endif
+
+
 #define REMOVE_DEPTH_LIMIT 128
 
 double monotime()
@@ -363,7 +368,7 @@ long physical_cores()
 
 uint64_t physical_memory()
 {
-    #ifdef __APPLE_
+    #ifdef __APPLE__
         uint64_t bytes = 0;
         size_t n =sizeof(bytes);
         if (sysctlbyname("hw.memsize", &bytes, &n, NULL, 0) == 0)
