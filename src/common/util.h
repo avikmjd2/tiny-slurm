@@ -21,5 +21,8 @@ bool write_file(const char *path, const void *data, size_t n, mode_t mode);
 bool copy_file(const char *src, const char *dst, mode_t mode);
 bool remove_tree(const char *path);
 
+long physical_cores();
+uint64_t physical_memory();
+
 
 #endif

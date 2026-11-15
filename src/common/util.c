@@ -355,3 +355,24 @@ bool remove_tree(const char *path)
     return ok;
 }
 
+long physical_cores()
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : 1;
+}
+
+uint64_t physical_memory()
+{
+    #ifdef __APPLE_
+        uint64_t bytes = 0;
+        size_t n =sizeof(bytes);
+        if (sysctlbyname("hw.memsize", &bytes, &n, NULL, 0) == 0)
+        return bytes;
+    #else
+        long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGE_SIZE);
+        if(pages > 0 && size >0)
+        return (uint64_t)pages * (uint64_t)size;
+    #endif
+        return 0;
+
+}
