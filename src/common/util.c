@@ -337,21 +337,21 @@ bool remove_tree(const char *path)
 {
     struct stat st;
     if (lstat(path, &st))
-        return errno == ENOENT;
+    return errno == ENOENT;
     if (!S_ISDIR(st.st_mode))
-        return unlink(path) == 0 || errno == ENOENT;
+    return unlink(path) == 0 || errno == ENOENT;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    // chmod follows symlinks: same non-root-only caveat as in remove_entry.
+    // chmod follows symlinks, same non-root-only caveat as in remove_entry.
     if (fd < 0 && errno == EACCES && chmod(path, 0700) == 0)
     fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 
     if (fd < 0)
     return false;
-    
+
     fchmod(fd, 0700);
     bool ok = remove_children(fd, 0);
     if (rmdir(path) != 0 && errno != ENOENT)
-        ok = false;
+    ok = false;
     return ok;
 }
 

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <sys/types.h>
-#include <common/buffer.h>
+#include "common/buffer.h"
 
 double monotime();
 void log_line(const char *tag, const char *format, ...) __attribute__((format(printf, 2, 3)));
@@ -19,7 +19,7 @@ bool read_file(const char *path, Buffer *out, size_t limit);      /* follows sym
 bool read_job_file(const char *path, Buffer *out, size_t limit);  /* never follows: job-controlled paths  */
 bool write_file(const char *path, const void *data, size_t n, mode_t mode);
 bool copy_file(const char *src, const char *dst, mode_t mode);
-void remove_tree(const char *path);
+bool remove_tree(const char *path);
 
 
 #endif
