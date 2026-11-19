@@ -52,8 +52,8 @@ int active_runs(WorkerRuntime* w)
         if(run->assigned && !run->finished)
         count++;
 
-        return count;
     }
+    return count;
 }
 
 static void child_error(const char* operation)
