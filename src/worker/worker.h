@@ -53,6 +53,8 @@ typedef struct
     Run *runs;
 } WorkerRuntime;
 
+Run *run_find(WorkerRuntime *w, int id, int generation, bool create);
+int active_runs(WorkerRuntime *w);
 
 
 #endif
