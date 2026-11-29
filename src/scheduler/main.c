@@ -126,6 +126,23 @@ static void rescue_jobs(Scheduler *s, Worker *w){
     }
 }
 
+static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **reason){
+    int ac, ar, ag, an, bc, br, bg, bn;
+    worker_usage(s, a, &ac, &ar, &ag, &an);
+    worker_usage(s, b, &bc, &br, &bg, &bn);
+    (void)j;
+    if(a->cpu != b->cpu){
+        *reason = "lower CPU load";
+        return a->cpu < b->cpu;
+    }
+    if(an != bn){
+        *reason = "fewer running jobs";
+        return an < bn;
+    }
+    *reason = "equal load and job count; lower worker ID";
+    return a->id < b->id;
+}
+
 // Worker completed the job
 static void receive_result(Peer *p, Buffer *message){
     // message_job returns the job only if its still running, belongs to the worker that sent the report and has same generation
@@ -311,12 +328,23 @@ void scheduling_pass(Scheduler *s){
 
     for(i = 0; i < n; i++){
         Job *j = ordered[i];
-        Worker *best = NULL;
-        // Find the first qualifying job
-        for(Worker *w = s->workers; w != NULL; w = w->next){
-            if(qualifies(s, w, j)){
+
+        // Updated to find the best qualifying job
+        // Most preferred is one with least CPU load, then least number, then lower id
+        Worker *best = NULL, *runner_up = NULL;
+        for(Worker *w = s->workers; w; w = w->next){
+            if(!qualifies(s, w, j))
+                continue;
+            if(!best)
                 best = w;
-                break;
+            else{
+                const char *reason;
+                if (preferred(s, w, best, j, &reason)) {
+                    runner_up = best;
+                    best = w;
+                } else if (!runner_up || preferred(s, w, runner_up, j, &reason)) {
+                    runner_up = w;
+                }
             }
         }
         // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
@@ -325,9 +353,18 @@ void scheduling_pass(Scheduler *s){
                 break;
             continue;
         }
-        // prepare and send the assignment
-        log_line("SCHEDULER", "Job %d -> Worker %d (first qualifying worker)", j->id, best->id);
 
+        // atleast one other worker qualified
+        if(runner_up){
+            const char *reason;
+            // Compare the two again to add reason to the log
+            preferred(s, best, runner_up, j, &reason);
+            log_line("SCHEDULER","Job %d -> Worker %d (chosen over %d: %s; CPU %.1f%% vs %.1f%%)",j->id,best->id,runner_up->id,reason,best->cpu,runner_up->cpu);
+        }else{
+            log_line("SCHEDULER", "Job %d -> Worker %d (only qualifying worker)", j->id, best->id);
+        }
+        
+        // prepare and send the assignment
         j->worker = best;
         j->generation++;
         j->pid = 0;
