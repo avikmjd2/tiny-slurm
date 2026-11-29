@@ -208,10 +208,36 @@ static void receive_result(Peer *p, Buffer *message){
     j->cpu_ms = cpu;
     j->pid = 0; // clear the pid, process has ended
 
-    // Set the final state with diagnosis
-    (void)reason;
-    snprintf(j->diagnosis, sizeof(j->diagnosis), "%s", diagnosis);
-    job_transition(p->scheduler, j, success ? COMPLETED : FAILED, diagnosis);
+    // Decide whether the job is finished or should go back in queue
+
+    // A stop request can cross the worker's result in flight
+    if(j->stopping != STOP_NONE) // does scheduler have a pending stop request for this job
+        reason = j->stopping; // replace reason from workers report with schedulers pending reason
+
+    if(reason == STOP_CANCEL){ // if the job was cancelled
+        if(!*j->diagnosis)
+            // if nothing in diagnosis, add default message
+            snprintf(j->diagnosis, sizeof(j->diagnosis), "Cancelled by user");
+        // Mark it cancelled
+        job_transition(p->scheduler, j, CANCELLED, j->diagnosis);
+    }   // preempted or migrated 
+    else if(reason == STOP_PREEMPT || reason == STOP_MIGRATE){
+        // tmp string buffer for transition message
+        char detail[256];
+        if(reason == STOP_MIGRATE) // in case of migration, save old workers id
+            j->migrated_from = p->worker->id;
+
+        j->worker = NULL;
+        snprintf(detail,sizeof(detail),"%s on Worker %d; resumes from checkpoint #%u; no retry charged",reason == STOP_MIGRATE ? "Migrated" : "Preempted",p->worker->id,j->checkpoint_number);
+        job_transition(p->scheduler, j, QUEUED, detail);
+    }else{
+        // finish the job normally
+        snprintf(j->diagnosis, sizeof(j->diagnosis), "%s", diagnosis);
+        job_transition(p->scheduler, j, success ? COMPLETED : FAILED, diagnosis);
+    }
+
+    // clears the pending stop request
+    j->stopping = STOP_NONE;
 }
 
 // Reads the current time once, then updates the workers state
