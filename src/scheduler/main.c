@@ -126,6 +126,7 @@ static void rescue_jobs(Scheduler *s, Worker *w){
     }
 }
 
+// Compare two workers
 static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **reason){
     int ac, ar, ag, an, bc, br, bg, bn;
     worker_usage(s, a, &ac, &ar, &ag, &an);
@@ -141,6 +142,43 @@ static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **r
     }
     *reason = "equal load and job count; lower worker ID";
     return a->id < b->id;
+}
+
+// recieve the output sent by the worker
+static void receive_output(Peer *p, Buffer *message){
+    // Validate the chunk sent by the worker
+    Job *j = message_job(p, message);
+    // Read teh output bytes and it length
+    size_t n;
+    const unsigned char *data = get_blob(message, &n);
+    // if the save message is malformed or job invalidated by msg_job
+    if(!buffer_done(message) || !j)
+        return;
+
+    // if new chunk is more than 64 Kib, save its last 64Kib
+    if(n >= LOG_CAPACITY){
+        j->output.len = 0;
+        buffer_append(&j->output, data + n - LOG_CAPACITY, LOG_CAPACITY);
+    }else{
+        // if adding this exceeds space, make room first
+        if(j->output.len + n > LOG_CAPACITY){
+            size_t remove = j->output.len + n - LOG_CAPACITY;
+            // skip the first remove bytes and move the rest bytes to start
+            memmove(j->output.data, j->output.data + remove, j->output.len - remove);
+            j->output.len -= remove;
+        }
+        buffer_append(&j->output, data, n);
+    }
+
+    // Send the new chunk to clients using log <id> -f 
+    Buffer b = {0};
+    put_u32(&b, j->id);
+    put_blob(&b, data, n);
+    for(Peer *client = p->scheduler->peers; client != NULL; client = client->next){
+        if(client->role == 1 && client->following == j->id)
+            connection_send(&client->connection, M_LOG, &b);
+    }
+    buffer_free(&b);
 }
 
 // Worker completed the job
@@ -293,6 +331,9 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
     case M_HEARTBEAT:
         receive_heartbeat(p, message);
         break;
+    case M_OUTPUT:
+        receive_output(p, message);
+        break;
     default:
         message->bad = true;
     }
@@ -363,7 +404,7 @@ void scheduling_pass(Scheduler *s){
         }else{
             log_line("SCHEDULER", "Job %d -> Worker %d (only qualifying worker)", j->id, best->id);
         }
-        
+
         // prepare and send the assignment
         j->worker = best;
         j->generation++;
