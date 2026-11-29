@@ -144,5 +144,6 @@ bool job_terminal(const Job *j);
 Job *find_job(Scheduler *s, int id);
 size_t queued_count(Scheduler *s);
 void worker_usage(Scheduler *s, Worker *w, int *cores, int *ram, int *gpu, int *jobs);
+void worker_transition(Scheduler *s, Worker *w, WorkerState state, const char *reason);
 
 #endif

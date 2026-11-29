@@ -13,6 +13,7 @@ static void on_signal(int signal_number) {
     stopping = 1;
 }
 
+// if its still running, belongs to the worker that sent the report and has same generation
 static Job *message_job(Peer *p, Buffer *message){
     // Read two numbers from the message
     int id = (int)get_u32(message);
@@ -47,68 +48,43 @@ static bool qualifies(Scheduler *s, Worker *w, Job *j) {
     return j->spec.cores <= w->cores - cores && j->spec.ram <= w->ram - ram && j->spec.gpu <= w->gpu - gpu;
 }
 
-void scheduling_pass(Scheduler *s){
-    // Count the queued jobs
-    size_t n = 0;
-    for(Job *j = s->jobs; j != NULL; j = j->next){
-        if(j->state == QUEUED)
-            n++;
-    }
-    if(!n)
+static void receive_heartbeat(Peer *p, Buffer *message){
+    uint32_t id = get_u32(message); // worker id
+    uint32_t cpu = get_u32(message); // cpus overall load %*100
+    uint32_t count = get_u32(message); // how manny job records follow (each 32 bytes)
+
+    if(message->bad || id != (uint32_t)p->worker->id || cpu > 10000 || count > 100000 ||
+        message->len - message->pos != (size_t)count * 32){
+        message->bad = true;
         return;
-    // build a temp array of pointers to these jobs
-    Job **ordered = xcalloc(n, sizeof(*ordered));
-    size_t i = 0;
-    double now = monotime();
-    for(Job *j = s->jobs; j; j = j->next){
-        if(j->state != QUEUED)
-            continue;
-        // Update the jobs priority, every 10 seconds decrease priority by 1, thus moving waiting job up
-        // In FiFo all jobs at 1
-        int aging = (int)((now - j->queued_at) / 10);
-        j->effective_priority = s->priority ? j->spec.priority - aging : 1;
-        if(j->effective_priority < 1)
-            j->effective_priority = 1;
-        ordered[i++] = j;
     }
 
-    // Sort the jobs
-    qsort(ordered, n, sizeof(*ordered), ordered_jobs);
+    // for each record
+    for(uint32_t i = 0; i < count; i++){
+        // Check if its still running, belongs to the worker that sent the report and has same generation
+        Job *j = message_job(p, message);
 
-    for(i = 0; i < n; i++){
-        Job *j = ordered[i];
-        Worker *best = NULL;
-        // Find the first qualifying job
-        for(Worker *w = s->workers; w != NULL; w = w->next){
-            if(qualifies(s, w, j)){
-                best = w;
-                break;
-            }
+        uint64_t ram = get_u64(message);
+        uint64_t faults = get_u64(message);
+        uint64_t cpu_ms = get_u64(message);
+        if(j){
+            j->ram = ram;
+            if(ram > j->peak_ram)
+                j->peak_ram = ram;
+            j->faults = faults;
+            j->cpu_ms = cpu_ms;
         }
-        // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
-        if(!best){
-            if(!s->priority)
-                break;
-            continue;
-        }
-        // prepare and send the assignment
-        log_line("SCHEDULER", "Job %d -> Worker %d (first qualifying worker)", j->id, best->id);
-
-        j->worker = best;
-        j->generation++;
-        j->pid = 0;
-        j->stopping = STOP_NONE;
-        j->ram = j->faults = j->cpu_ms = 0;
-        
-        char reason[128];
-        snprintf(reason,sizeof(reason),"Worker %d, attempt %d; checkpoint #%u",best->id,j->attempts,j->checkpoint_number);
-
-        // Change jobs state
-        job_transition(s, j, RUNNING, reason);
-        // send it
-        send_assignment(s, j, false);
     }
-    free(ordered);
+
+    // Confirms whole messsage consumed with no errors
+    if(!buffer_done(message))
+        return;
+
+    // Update last heartbeat
+    p->worker->heartbeat_at = monotime();
+    p->worker->cpu = cpu / 100.0; // Store workers CPU load as percentage
+    if(p->worker->state == SUSPECTED)
+        worker_transition(p->scheduler, p->worker, p->worker->draining ? DRAINING : ALIVE, "heartbeat received");
 }
 
 // Worker completed the job
@@ -241,10 +217,76 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
         }
         break;
     }
-
+    case M_HEARTBEAT:
+        receive_heartbeat(p, message);
+        break;
     default:
         message->bad = true;
     }
+}
+
+void scheduling_pass(Scheduler *s){
+    // Count the queued jobs
+    size_t n = 0;
+    for(Job *j = s->jobs; j != NULL; j = j->next){
+        if(j->state == QUEUED)
+            n++;
+    }
+    if(!n)
+        return;
+    // build a temp array of pointers to these jobs
+    Job **ordered = xcalloc(n, sizeof(*ordered));
+    size_t i = 0;
+    double now = monotime();
+    for(Job *j = s->jobs; j; j = j->next){
+        if(j->state != QUEUED)
+            continue;
+        // Update the jobs priority, every 10 seconds decrease priority by 1, thus moving waiting job up
+        // In FiFo all jobs at 1
+        int aging = (int)((now - j->queued_at) / 10);
+        j->effective_priority = s->priority ? j->spec.priority - aging : 1;
+        if(j->effective_priority < 1)
+            j->effective_priority = 1;
+        ordered[i++] = j;
+    }
+
+    // Sort the jobs
+    qsort(ordered, n, sizeof(*ordered), ordered_jobs);
+
+    for(i = 0; i < n; i++){
+        Job *j = ordered[i];
+        Worker *best = NULL;
+        // Find the first qualifying job
+        for(Worker *w = s->workers; w != NULL; w = w->next){
+            if(qualifies(s, w, j)){
+                best = w;
+                break;
+            }
+        }
+        // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
+        if(!best){
+            if(!s->priority)
+                break;
+            continue;
+        }
+        // prepare and send the assignment
+        log_line("SCHEDULER", "Job %d -> Worker %d (first qualifying worker)", j->id, best->id);
+
+        j->worker = best;
+        j->generation++;
+        j->pid = 0;
+        j->stopping = STOP_NONE;
+        j->ram = j->faults = j->cpu_ms = 0;
+        
+        char reason[128];
+        snprintf(reason,sizeof(reason),"Worker %d, attempt %d; checkpoint #%u",best->id,j->attempts,j->checkpoint_number);
+
+        // Change jobs state
+        job_transition(s, j, RUNNING, reason);
+        // send it
+        send_assignment(s, j, false);
+    }
+    free(ordered);
 }
 
 int main(int argc, char **argv) {
