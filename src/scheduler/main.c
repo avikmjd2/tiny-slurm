@@ -111,6 +111,39 @@ void scheduling_pass(Scheduler *s){
     free(ordered);
 }
 
+// Worker completed the job
+static void receive_result(Peer *p, Buffer *message){
+    // message_job returns the job only if its still running, belongs to the worker that sent the report and has same generation
+    Job *j = message_job(p, message);
+
+    // Read the report from message
+    bool success = get_u32(message) != 0;
+    enum StopReason reason = get_u32(message);
+
+    char diagnosis[512];
+    get_text(message, diagnosis, sizeof(diagnosis));
+    uint64_t peak = get_u64(message);
+    uint64_t faults = get_u64(message);
+    uint64_t cpu = get_u64(message);
+
+    // if message is malformed or invalidated by message job
+    if(!buffer_done(message) || !j)
+        return;
+
+    // Save the final details
+    if(peak > j->peak_ram)
+        j->peak_ram = peak;
+    j->ram = peak;
+    j->faults = faults;
+    j->cpu_ms = cpu;
+    j->pid = 0; // clear the pid, process has ended
+
+    // Set the final state with diagnosis
+    (void)reason;
+    snprintf(j->diagnosis, sizeof(j->diagnosis), "%s", diagnosis);
+    job_transition(p->scheduler, j, success ? COMPLETED : FAILED, diagnosis);
+}
+
 void scheduler_message(void *context, uint32_t type, Buffer *message) {
     // the peer whose connection received this message
     Peer *p = context;
@@ -192,6 +225,23 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
     }
     // Message from alive workers handled here
     switch(type){
+    case M_RESULT: // Worker has finished the run
+        receive_result(p, message);
+        break;
+
+    case M_STARTED: { // Worker has launched a process
+        // Check the reports match the job
+        Job *j = message_job(p, message);
+        // read the pid
+        int pid = (int)get_u32(message);
+
+        if(buffer_done(message) && j){ // if valid report, log it
+            j->pid = pid;
+            log_line("SCHEDULER", "Job %d started on Worker %d (PID %d)", j->id, p->worker->id, pid);
+        }
+        break;
+    }
+
     default:
         message->bad = true;
     }
