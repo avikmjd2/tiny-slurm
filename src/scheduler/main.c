@@ -87,6 +87,45 @@ static void receive_heartbeat(Peer *p, Buffer *message){
         worker_transition(p->scheduler, p->worker, p->worker->draining ? DRAINING : ALIVE, "heartbeat received");
 }
 
+// Loop through the jobs and rescue the ones running on this worker
+static void rescue_jobs(Scheduler *s, Worker *w){
+    for(Job *j = s->jobs; j; j = j->next){
+        if(j->state != RUNNING || j->worker != w)
+            continue;
+        // Clear the worker pointer and pid
+        j->worker = NULL;
+        j->pid = 0;
+        // Check why the job was running or stopping
+
+        // user requested cancellation, mark it cancelled
+        if(j->stopping == STOP_CANCEL){
+            job_transition(s, j, CANCELLED, j->diagnosis);
+            continue;
+        }
+        // Job was being preempted or migrated
+        if(j->stopping == STOP_PREEMPT || j->stopping == STOP_MIGRATE){
+            // Put it back in Queue without charging a retry
+            if(j->stopping == STOP_MIGRATE)
+            // For migration, remember worker it came from
+                j->migrated_from = w->id;
+            j->stopping = STOP_NONE;
+            job_transition(s, j, QUEUED, "Worker lost during requested stop; no retry charged");
+            continue;
+        }
+        // if worker died during normal run, mark job lost
+        job_transition(s, j, LOST, "Worker declared DEAD");
+        // if attempts used up
+        if(j->attempts >= MAX_ATTEMPTS){
+            snprintf(j->diagnosis,sizeof(j->diagnosis),"Retry limit exceeded after %d attempts",MAX_ATTEMPTS);
+            // Mark it failed permanent
+            job_transition(s, j, FAILED_PERMANENT, j->diagnosis);
+        }else{ // if attempts remain requeue the job
+            j->attempts++;
+            job_transition(s, j, QUEUED, "Retry after worker failure; latest checkpoint retained");
+        }
+    }
+}
+
 // Worker completed the job
 static void receive_result(Peer *p, Buffer *message){
     // message_job returns the job only if its still running, belongs to the worker that sent the report and has same generation
@@ -118,6 +157,23 @@ static void receive_result(Peer *p, Buffer *message){
     (void)reason;
     snprintf(j->diagnosis, sizeof(j->diagnosis), "%s", diagnosis);
     job_transition(p->scheduler, j, success ? COMPLETED : FAILED, diagnosis);
+}
+
+// Reads the current time once, then updates the workers state
+void scheduler_timers(Scheduler *s){
+    double now = monotime();
+    for(Worker *w = s->workers; w; w = w->next){
+        if(w->state == DEAD)
+            continue;
+        double silent = now - w->heartbeat_at;
+        if(silent >= 6.3){
+            worker_transition(s, w, DEAD, "3 missed heartbeats");
+            if(w->peer)
+                w->peer->connection.failed = true;
+            rescue_jobs(s, w);
+        }else if(silent >= 2.3)
+            worker_transition(s, w, SUSPECTED, "missed heartbeat");
+    }
 }
 
 void scheduler_message(void *context, uint32_t type, Buffer *message) {
