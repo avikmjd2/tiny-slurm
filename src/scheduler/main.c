@@ -1,4 +1,190 @@
 #include "scheduler/scheduler.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <poll.h>
+#include <errno.h>
+
+static volatile sig_atomic_t stopping;
+static void on_signal(int signal_number) {
+    (void)signal_number;
+    stopping = 1;
+}
+
+int main(int argc, char **argv) {
+    // Create main scheduler
+    Scheduler s = {
+        .listener = -1, .discovery = -1, .next_job = 1, .next_worker = 1001, .next_cron = 1
+    };
+
+    int discovery_port = DEFAULT_DISCOVERY_PORT;
+
+    // arg validation
+    if((argc != 3 && argc != 5) || !positive_int(argv[1], &s.port) || s.port > 65535 || (strcmp(argv[2], "FIFO") && strcmp(argv[2], "PRIORITY")) || (argc == 5 && (strcmp(argv[3], "-discovery-port") || !positive_int(argv[4], &discovery_port) || discovery_port > 65535))) {
+        fprintf(stderr, "Usage: ./scheduler <port> <FIFO|PRIORITY> [-discovery-port <port>]\n");
+        return 1;
+    }
+
+    s.priority = !strcmp(argv[2], "PRIORITY");
+
+    // ignore sigpipe (write to a disconnected peer, so can be handled as write error)
+    signal(SIGPIPE, SIG_IGN);
+    // Route ctrlc and sigterm to ordinary cleanup path
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    // open TCP listener for connecting clients and workers
+    s.listener = tcp_listen(s.port);
+    // UDP socket for discovery requests
+    s.discovery = discovery_listen(discovery_port);
+
+    // if either failed, error handling
+    if(s.listener < 0 || s.discovery < 0){
+        perror("scheduler listen");
+        if(s.listener >= 0)
+            close(s.listener);
+        if(s.discovery >= 0)
+            close(s.discovery);
+        return 1;
+    }
+
+    log_line("SCHEDULER", "Started on port %d. Algorithm: %s", s.port, argv[2]);
+    log_line("SCHEDULER", "Discovery responder listening on UDP port %d.", discovery_port);
+    log_line("SCHEDULER", "Listening for incoming connections...");
+
+    double last_pass = 0;
+    while(!stopping){
+        size_t count = 2; // two server sockets + one per peer already in s.peers
+        for(Peer *p = s.peers; p; p = p->next){
+            count++;
+        }
+
+        // allocate fds array (poll reads and updates) and peer maps a sockets array slot back to schedulers peer record
+        struct pollfd *fds = xcalloc(count, sizeof(*fds));
+        Peer **peers = xcalloc(count, sizeof(*peers));
+
+        // Slot 0 watches TCP listener for pending connecton requests
+        fds[0] = (struct pollfd){.fd = s.listener, .events = POLLIN};
+        // Slot 1 wateches UDP socket for discovery datagram
+        fds[1] = (struct pollfd){.fd = s.discovery, .events = POLLIN};
+
+        // starting at slot 2, each peer pointer and its description in same index
+        size_t index = 2;
+        for(Peer *p = s.peers; p; p = p->next){
+            peers[index] = p;
+            // All set to pollin, peer also requests pollout when bytes are left to send
+            fds[index] = (struct pollfd){.fd = p->connection.fd, .events = POLLIN};
+            if(p->connection.output.len > p->connection.sent)
+                fds[index].events |= POLLOUT;
+            index++;
+        }
+
+        // Start poll
+        int ready = poll(fds, count, 100);
+
+        bool changed = false;
+
+        // if a signal interrupted poll, the code skips the error
+        // if not means error, set stopping, takes affect next iteration
+        if(ready < 0 && errno != EINTR) {
+            perror("poll");
+            stopping = 1;
+        }
+
+        // if tcp listener readable
+        if(fds[0].revents & POLLIN){
+            // try to accept up to 64 connections
+            // listener is non blovking
+            for(int accepted = 0; accepted < 64; accepted++){
+                int fd = tcp_accept(s.listener);
+                if(fd < 0)
+                    break;
+                // Allocate a peer and initialize its connection
+                // Give it pointer back to scheduler and record connection time
+                // inserts the peer at head of peers list
+                // role still 0, peer still has to identify itself
+                Peer *p = xcalloc(1, sizeof(*p));
+                connection_init(&p->connection, fd);
+                p->scheduler = &s;
+                p->connected_at = monotime();
+                p->next = s.peers;
+                s.peers = p;
+            }
+        }
+
+        // if udp has data, call discovery reply supply schedulers tcp port
+        if(fds[1].revents & POLLIN)
+            discovery_reply(s.discovery, s.port);
+
+        // iteract over the peers and check for data
+        for(index = 2; index < count; index++){
+            Peer *p = peers[index];
+            // if peer is readable (has send data)
+            if(fds[index].revents & POLLIN){
+                // call read with scheduler callback and peer as context
+                connection_read(&p->connection, scheduler_message, p);
+                changed = true;
+            }
+            // if peer reports to be writable, send its queued bytes
+            if(fds[index].revents & POLLOUT)
+                connection_flush(&p->connection);
+            // if hanguup, sockket error, or invalid descriptor, note error
+            if(fds[index].revents & (POLLHUP | POLLERR | POLLNVAL))
+                p->connection.failed = true;
+        }
+
+        // free the temporary arrays
+        free(fds);
+        free(peers);
+
+        // check whats due and deal with heartbeats
+        scheduler_timers(&s);
+
+        // To remove a peer from list
+        Peer **link = &s.peers; // link points to the pointer pointing to current peer
+        while(*link){
+            Peer *p = *link; // get the current peer
+            // if new peer still hasnt identified itself for this long, remove it
+            if(p->role == 0 && monotime() - p->connected_at > 10)
+                p->connection.failed = true;
+            // if not a failed peer move to next
+            if(!p->connection.failed){
+                link = &p->next;
+                continue;
+            }
+
+            // if its worker, make its refernce to the peer null
+            if(p->worker){
+                p->worker->peer = NULL;
+                log_line("SCHEDULER","Worker %d disconnected (%s)",p->worker->id,worker_state_name(p->worker->state));
+            }else if(p->role == 1)
+                log_line("SCHEDULER", "Client '%s' disconnected", p->user);
+            // Update the pointer thats pointing on this peer, to point to the next peer directly
+            *link = p->next;
+            connection_close(&p->connection);
+            free(p);
+            changed = true;
+        }
+        // Run a scheduling pass when, when changed is set (ie a queued job can start on a worker now)
+        if(changed || monotime() - last_pass >= 1){
+            scheduling_pass(&s);
+            last_pass = monotime();
+        }
+        // Flush anything queued during this iteration (some dont have pollout but could still need flush)
+        for(Peer *p = s.peers; p; p = p->next)
+            connection_flush(&p->connection);
+    }
+
+    // Scheduler loop end
+    log_line("SCHEDULER", "Shutting down; workers will terminate their active jobs on disconnect.");
+    scheduler_cleanup(&s);
+    close(s.listener);
+    close(s.discovery);
+
+    return 0;
+}
 
 void scheduler_message(void *context, uint32_t type, Buffer *message) {
     // the peer whose connection received this message
