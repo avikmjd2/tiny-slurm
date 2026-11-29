@@ -148,6 +148,7 @@ void connection_read(Connection *c, MessageHandler handler, void *context){
                 break; // incomplete payload
             }
             Buffer payload = {.data = c->input.data + used + 8, .len = size}; // hand the payload to handler
+            // call scheduler message handler
             handler(context, type, &payload);
             used += 8u + size;
             if(payload.bad || !buffer_done(&payload)){

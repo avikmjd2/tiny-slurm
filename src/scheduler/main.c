@@ -22,6 +22,95 @@ static Job *message_job(Peer *p, Buffer *message){
     return j && j->state == RUNNING && j->worker == p->worker && j->generation == generation?j                                                                                         : NULL;
 }
 
+// Decide which job comes first
+// function for qsort on Job*
+static int ordered_jobs(const void *left, const void *right){
+
+    const Job *a = *(Job *const *)left, *b = *(Job *const *)right;
+
+    // Check first by priority (even in fifo, since priority is same there), smaller first
+    if(a->effective_priority != b->effective_priority)
+        return a->effective_priority - b->effective_priority;
+
+    // Sort by job id second fifo
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+// Checks whether one worker can take a job
+static bool qualifies(Scheduler *s, Worker *w, Job *j) {
+    if(w->state != ALIVE || !w->peer || w->peer->connection.failed)
+        return false;
+    int cores, ram, gpu, jobs;
+    // Get its core details
+    worker_usage(s, w, &cores, &ram, &gpu, &jobs);
+
+    return j->spec.cores <= w->cores - cores && j->spec.ram <= w->ram - ram && j->spec.gpu <= w->gpu - gpu;
+}
+
+void scheduling_pass(Scheduler *s){
+    // Count the queued jobs
+    size_t n = 0;
+    for(Job *j = s->jobs; j != NULL; j = j->next){
+        if(j->state == QUEUED)
+            n++;
+    }
+    if(!n)
+        return;
+    // build a temp array of pointers to these jobs
+    Job **ordered = xcalloc(n, sizeof(*ordered));
+    size_t i = 0;
+    double now = monotime();
+    for(Job *j = s->jobs; j; j = j->next){
+        if(j->state != QUEUED)
+            continue;
+        // Update the jobs priority, every 10 seconds decrease priority by 1, thus moving waiting job up
+        // In FiFo all jobs at 1
+        int aging = (int)((now - j->queued_at) / 10);
+        j->effective_priority = s->priority ? j->spec.priority - aging : 1;
+        if(j->effective_priority < 1)
+            j->effective_priority = 1;
+        ordered[i++] = j;
+    }
+
+    // Sort the jobs
+    qsort(ordered, n, sizeof(*ordered), ordered_jobs);
+
+    for(i = 0; i < n; i++){
+        Job *j = ordered[i];
+        Worker *best = NULL;
+        // Find the first qualifying job
+        for(Worker *w = s->workers; w != NULL; w = w->next){
+            if(qualifies(s, w, j)){
+                best = w;
+                break;
+            }
+        }
+        // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
+        if(!best){
+            if(!s->priority)
+                break;
+            continue;
+        }
+        // prepare and send the assignment
+        log_line("SCHEDULER", "Job %d -> Worker %d (first qualifying worker)", j->id, best->id);
+
+        j->worker = best;
+        j->generation++;
+        j->pid = 0;
+        j->stopping = STOP_NONE;
+        j->ram = j->faults = j->cpu_ms = 0;
+        
+        char reason[128];
+        snprintf(reason,sizeof(reason),"Worker %d, attempt %d; checkpoint #%u",best->id,j->attempts,j->checkpoint_number);
+
+        // Change jobs state
+        job_transition(s, j, RUNNING, reason);
+        // send it
+        send_assignment(s, j, false);
+    }
+    free(ordered);
+}
+
 void scheduler_message(void *context, uint32_t type, Buffer *message) {
     // the peer whose connection received this message
     Peer *p = context;
