@@ -181,7 +181,7 @@ static void receive_output(Peer *p, Buffer *message){
     buffer_free(&b);
 }
 
-// Worker completed the job
+// Worker completed a run of job (could be completed/failure,stop for cancel, stop for preempt or migrate)
 static void receive_result(Peer *p, Buffer *message){
     // message_job returns the job only if its still running, belongs to the worker that sent the report and has same generation
     Job *j = message_job(p, message);
@@ -246,14 +246,21 @@ void scheduler_timers(Scheduler *s){
     for(Worker *w = s->workers; w; w = w->next){
         if(w->state == DEAD)
             continue;
+        int c, r, g, jobs;
+        worker_usage(s, w, &c, &r, &g, &jobs);
+        // worker previously asked to drain, workers connection is gone, scheduler sees zero jobs runnning on it
+        if(w->draining && !w->peer && !jobs)
+            continue;
         double silent = now - w->heartbeat_at;
         if(silent >= 6.3){
             worker_transition(s, w, DEAD, "3 missed heartbeats");
             if(w->peer)
                 w->peer->connection.failed = true;
             rescue_jobs(s, w);
-        }else if(silent >= 2.3)
+        }else if(silent >= 2.3){
             worker_transition(s, w, SUSPECTED, "missed heartbeat");
+
+        }
     }
 }
 
@@ -359,6 +366,14 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
         break;
     case M_OUTPUT:
         receive_output(p, message);
+        break;
+    case M_DRAIN: // Let my current jobs finish and dont send me any new messages
+        // Checks message has no more extra bytes
+        if(buffer_done(message)){
+            p->worker->draining = true; // remember that worker asked to drain (now suspected -> draining not alive)
+            // Changes workers state, qualifies function requires worker to be alive, so skipped in next scheduling
+            worker_transition(s, p->worker, DRAINING, "requested locally");
+        }
         break;
     default:
         message->bad = true;
