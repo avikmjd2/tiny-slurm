@@ -13,6 +13,101 @@ static void on_signal(int signal_number) {
     stopping = 1;
 }
 
+static Job *message_job(Peer *p, Buffer *message){
+    // Read two numbers from the message
+    int id = (int)get_u32(message);
+    int generation = (int)get_u32(message);
+    // look for that job in scheduler
+    Job *j = find_job(p->scheduler, id);
+    return j && j->state == RUNNING && j->worker == p->worker && j->generation == generation?j                                                                                         : NULL;
+}
+
+void scheduler_message(void *context, uint32_t type, Buffer *message) {
+    // the peer whose connection received this message
+    Peer *p = context;
+    Scheduler *s = p->scheduler;
+
+    // the other end has not identified itself as a client or worker yet
+    if(p->role == 0){
+        // a login message means the other end wants to be a client
+        if(type == M_LOGIN){
+            // read the username into this peer's user array
+            get_text(message, p->user, sizeof(p->user));
+
+            // reject a malformed message or an invalid username
+            if(!buffer_done(message) || !username_valid(p->user)){
+                // mark the message as bad so the connection gets closed
+                message->bad = true;
+                return;
+            }
+
+            // identify this peer as a client
+            p->role = 1;
+
+            // queue a welcome message with the accepted username
+            connection_text(&p->connection, M_WELCOME, p->user);
+
+            // print the login on the scheduler's side
+            log_line("SCHEDULER", "Client '%s' logged in", p->user);
+        }else if(type == M_REGISTER){ // Register a worker
+            Worker *w = xcalloc(1, sizeof(*w));
+
+            w->cores = (int)get_u32(message);
+            w->ram = (int)get_u32(message);
+            w->gpu = (int)get_u32(message);
+
+            set_worker_hashes(w, message);
+
+            if(!buffer_done(message) || w->cores <= 0 || w->ram <= 0 || w->gpu < 0){
+                free(w->hashes);
+                free(w);
+                message->bad = true;
+                return;
+            }
+
+            w->id = s->next_worker++; // assign it id
+            w->state = ALIVE; // mark it alive
+            w->heartbeat_at = monotime(); // store last heartbeat time
+            w->peer = p; // connect it to this peer
+            // append it to workers
+            w->next = s->workers; 
+            s->workers = w;
+            // connect peer to worker
+            p->worker = w;
+            p->role = 2;
+
+            // Send the welcome message
+            Buffer b = {0};
+            // write the workers id into it
+            put_u32(&b, w->id); 
+            connection_send(&p->connection, M_WELCOME, &b);
+            buffer_free(&b); // release temp
+
+            log_line("SCHEDULER","Worker %d connected -> ALIVE. Cores: %d, RAM: %dMB, GPU: %d; cached programs: %zu",w->id,w->cores,w->ram,w->gpu,w->hash_count);
+        }else{
+            // any other message type from peer as bad
+            message->bad = true;
+        }
+        return;
+    }
+    // handle an existing client
+    if(p->role == 1){
+        // B: M_COMMAND and M_UNFOLLOW 
+        message->bad = true;
+        return;
+    }
+    // handle a dead worker
+    if(p->worker->state == DEAD){
+        message->pos = message->len;
+        return;
+    }
+    // Message from alive workers handled here
+    switch(type){
+    default:
+        message->bad = true;
+    }
+}
+
 int main(int argc, char **argv) {
     // Create main scheduler
     Scheduler s = {
@@ -184,35 +279,4 @@ int main(int argc, char **argv) {
     close(s.discovery);
 
     return 0;
-}
-
-void scheduler_message(void *context, uint32_t type, Buffer *message) {
-    // the peer whose connection received this message
-    Peer *p = context;
-
-    // the other end has not identified itself as a client or worker yet
-    if (p->role == 0) {
-        // a login message means the other end wants to be a client
-        if (type == M_LOGIN) {
-            // read the username into this peer's user array
-            get_text(message, p->user, sizeof(p->user));
-
-            // reject a malformed message or an invalid username
-            if (!buffer_done(message) || !username_valid(p->user)) {
-                // mark the message as bad so the connection gets closed
-                message->bad = true;
-                return;
-            }
-
-            // identify this peer as a client
-            p->role = 1;
-
-            // queue a welcome message with the accepted username
-            connection_text(&p->connection, M_WELCOME, p->user);
-
-            // print the login on the scheduler's side
-            log_line("SCHEDULER", "Client '%s' logged in", p->user);
-        }
-
-    }
 }
