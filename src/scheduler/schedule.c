@@ -112,19 +112,35 @@ static void rescue_jobs(Scheduler *s, Worker *w){
     }
 }
 
-// Compare two workers
+// Compare two workers that already qualify for job
+// return true if worker a wins, and fills the reason in log
+// Earlier only Lower Cpu load, then fewer running jobs, then lower id
+// Now above these 3, first prefer an idle worker over busy one, then worker thats already cached the jobs executable
 static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **reason){
-    int ac, ar, ag, an, bc, br, bg, bn;
-    worker_usage(s, a, &ac, &ar, &ag, &an);
-    worker_usage(s, b, &bc, &br, &bg, &bn);
-    (void)j;
+    int used_cores_a, used_ram_a, used_gpus_a, running_jobs_a;
+    int used_cores_b, used_ram_b, used_gpus_b, running_jobs_b;
+    worker_usage(s, a, &used_cores_a, &used_ram_a, &used_gpus_a, &running_jobs_a);
+    worker_usage(s, b, &used_cores_b, &used_ram_b, &used_gpus_b, &running_jobs_b);
+    // Check whether exactly one worker is idle
+    if((running_jobs_a == 0) != (running_jobs_b == 0)){
+        *reason = "idle vs busy";
+        return running_jobs_a == 0; // return true if a idle, else false
+    }
+    // Get the executables hash if the job has an artifact 
+    const char *hash = j->spec.artifact ? j->spec.artifact->hash : "";
+    bool has_binary_a = worker_has(a, hash), has_binary_b = worker_has(b, hash);
+    if(has_binary_a != has_binary_b){
+        *reason = "binary cached vs not cached within the same idle/busy group";
+        return has_binary_a;
+    }
+    
     if(a->cpu != b->cpu){
         *reason = "lower CPU load";
         return a->cpu < b->cpu;
     }
-    if(an != bn){
+    if(running_jobs_a != running_jobs_b){
         *reason = "fewer running jobs";
-        return an < bn;
+        return running_jobs_a < running_jobs_b;
     }
     *reason = "equal load and job count; lower worker ID";
     return a->id < b->id;
