@@ -1,4 +1,5 @@
 #include "scheduler/scheduler.h"
+#include "common/sha256.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,6 +193,31 @@ void reply(Peer *p, const char *format, ...) {
     connection_text(&p->connection, M_RESPONSE, text);
 }
 
+// send an asynchronous event notification to all connections belonging to the job's owner
+void owner_event(Scheduler *s, Job *j, const char *format, ...) {
+    // buffer to hold the formatted event notification text
+    char text[2048];
+
+    // basically points to the first argument of ... and is an iterator?
+    va_list args;
+    va_start(args, format);
+
+    // format the message string from args into text buffer
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+
+    // loop through every connected peer in the scheduler's peer list
+    for (Peer *p = s->peers; p; p = p->next) {
+        // ensure peer is an authenticated client session (role 1)
+        // and that their login username matches this job's owner (j->user)
+        // (this ensures events only reach the job's owner, even across multiple reconnected sessions)
+        if (p->role == 1 && !strcmp(p->user, j->user)) {
+            // send M_EVENT message frame to the client connection
+            connection_text(&p->connection, M_EVENT, text);
+        }
+    }
+}
+
 // what to do with jobs in waiting (waiting job becomes queued when all its dependencies are complete or cancelled when any dependencies fail)
 // Takes scheduler as ip to inspect and update the job list
 void resolve_dependencies(Scheduler *s){
@@ -229,11 +255,53 @@ void resolve_dependencies(Scheduler *s){
     }while(changed); // Scan again after any state change
 }
 
-// load executable artifact and cache its hash
+// load executable binary from disk, hash with sha256, and store in scheduler artifacts list
 Artifact *load_artifact(Scheduler *s, const char *path) {
-    // for now justy a placeholder function
-    (void)s;
-    (void)path;
-    return NULL;
+    // if path has no slash, it's a bare PATH command (like "ls" or "echo") -> no binary transfer needed
+    if (!strchr(path, '/'))
+        return NULL;
+
+    // buffer to read the binary file bytes into memory
+    Buffer bytes = {0};
+
+    // read file up to MAX_FRAME - 8192 bytes (leaves headroom inside 256MB wire frame)
+    // if file cannot be read, does not exist, or exceeds size, return NULL to run by path
+    if (!read_file(path, &bytes, MAX_FRAME - 8192u)) {
+        buffer_free(&bytes);
+        return NULL;
+    }
+
+    // buffer for 64-hex-character sha256 digest + null terminator
+    char hash[65];
+    sha256_hex(bytes.data, bytes.len, hash);
+
+    // check if this exact binary was already loaded and cached earlier (content addressing)
+    for (Artifact *a = s->artifacts; a; a = a->next) {
+        if (!strcmp(a->hash, hash)) {
+            // identical hash found: free newly read bytes and reuse existing artifact
+            buffer_free(&bytes);
+            return a;
+        }
+    }
+
+    // allocate a new Artifact node
+    Artifact *a = xcalloc(1, sizeof(*a));
+    // store binary data buffer
+    a->bytes = bytes;
+    // copy hex hash string
+    memcpy(a->hash, hash, sizeof(hash));
+    // prepend to scheduler's artifacts linked list
+    a->next = s->artifacts;
+    s->artifacts = a;
+    return a;
+}
+
+// check whether a worker has an artifact with the given hash in its cache
+bool worker_has(Worker *w, const char *hash) {
+    // silence unused parameter warnings for now
+    (void)w;
+    (void)hash;
+    // return false so scheduler transfers binary until cache tracking lands in B18
+    return false;
 }
 

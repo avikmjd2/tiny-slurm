@@ -292,3 +292,71 @@ void scheduling_pass(Scheduler *s){
     }
     free(ordered);
 }
+
+// construct M_ASSIGN frame with job specs and binary, then dispatch to assigned worker
+void send_assignment(Scheduler *s, Job *j, bool force_binary) {
+    // silence unused scheduler pointer warning
+    (void)s;
+
+    // get the worker's TCP connection pointer
+    Connection *connection = &j->worker->peer->connection;
+
+    // buffer to serialize the assignment network message
+    Buffer b = {0};
+
+    // get pointer to cached executable artifact (or NULL if system command)
+    Artifact *a = j->spec.artifact;
+
+    // decide whether to transfer binary blob:
+    // true if artifact exists AND either force_binary is set or worker lacks this hash in cache
+    bool transfer = a && (force_binary || !worker_has(j->worker, a->hash));
+
+    // pack job identity and scheduling parameters into message frame
+    put_u32(&b, j->id);
+    put_u32(&b, j->generation);
+    put_u32(&b, j->spec.cores);
+    put_u32(&b, j->spec.ram);
+    put_u32(&b, j->spec.seconds);
+    put_u32(&b, j->spec.gpu);
+
+    // pack command string
+    put_text(&b, j->spec.command);
+
+    // pack artifact sha256 hex hash (or empty string if no artifact)
+    put_text(&b, a ? a->hash : "");
+
+    // pack boolean flag indicating whether binary blob is attached
+    put_u32(&b, transfer);
+
+    // pack executable binary data blob if transfer is true, otherwise empty blob
+    put_blob(&b, transfer ? a->bytes.data : NULL, transfer ? a->bytes.len : 0);
+
+    // transmit M_ASSIGN message frame over worker connection
+    connection_send(connection, M_ASSIGN, &b);
+
+    // release temporary serialization buffer memory
+    buffer_free(&b);
+
+    // log assignment dispatch with detailed diagnostic info matching specification
+    if (transfer)
+        log_line("SCHEDULER",
+                 "Job %d: sent %s (%zu bytes, sha256 %s) -> Worker %d",
+                 j->id,
+                 j->spec.command,
+                 a->bytes.len,
+                 a->hash,
+                 j->worker->id);
+    else if (a)
+        log_line("SCHEDULER",
+                 "Job %d: %s already cached (sha256 %s) on Worker %d, not sending",
+                 j->id,
+                 j->spec.command,
+                 a->hash,
+                 j->worker->id);
+    else
+        log_line("SCHEDULER",
+                 "Job %d: run by path %s on Worker %d",
+                 j->id,
+                 j->spec.command,
+                 j->worker->id);
+}

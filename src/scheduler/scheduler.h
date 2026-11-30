@@ -156,5 +156,10 @@ void handle_command(Peer *p, const char *command);
 Job *create_job(Scheduler *s, const JobSpec *spec, const char *user);
 // load executable artifact from disk
 Artifact *load_artifact(Scheduler *s, const char *path);
+// send event notifications to all active connections belonging to a job's owner
+void owner_event(Scheduler *s, Job *j, const char *format, ...)
+    __attribute__((format(printf, 3, 4)));
+// check whether a worker has an artifact with the given hash in its cache
+bool worker_has(Worker *w, const char *hash);
 
 #endif
