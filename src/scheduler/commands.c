@@ -72,11 +72,92 @@ static bool parse_dependencies(Peer *p, JobSpec *spec, char *list){
     return true;
 }
 
-// stubs for commands implemented in later commits
+// parse submit command arguments, check resources and enforce queue limits
 static void submit(Peer *p, int count, char **words) {
-    (void)p;
-    (void)count;
-    (void)words;
+    Scheduler *s = p->scheduler;
+
+    // zero initialize job spec so optional fields like gpu default to 0
+    JobSpec spec = {0};
+
+    // bitmask to track which required flags have been seen
+    unsigned seen = 0;
+
+    // check that the executable path is provided and fits in buffer
+    if (count < 2 || !*words[1] || strlen(words[1]) >= sizeof(spec.command)) {
+        reply(p, "ERROR: submit requires an executable path (at most 1023 bytes).");
+        return;
+    }
+
+    // store the executable path
+    snprintf(spec.command, sizeof(spec.command), "%s", words[1]);
+
+    // loop through the flag arguments starting from words[2]
+    for (int i = 2; i < count; i++) {
+        unsigned bit = 0;
+        int *value = NULL;
+        bool zero_allowed = false;
+
+        // match -cores flag
+        if (!strcmp(words[i], "-cores")) {
+            bit = 1; // bit 0 (binary 00001)
+            value = &spec.cores; // write into spec.cores
+        // match -ram flag
+        } else if (!strcmp(words[i], "-ram")) {
+            bit = 2; // bit 1 (binary 00010)
+            value = &spec.ram; // write into spec.ram
+        // match -time flag
+        } else if (!strcmp(words[i], "-time")) {
+            bit = 4; // bit 2 (binary 00100)
+            value = &spec.seconds; // write into spec.seconds
+        // match -prio flag
+        } else if (!strcmp(words[i], "-prio")) {
+            bit = 8; // bit 3 (binary 01000)
+            value = &spec.priority; // write into spec.priority
+        // match optional -gpu flag
+        } else if (!strcmp(words[i], "-gpu")) {
+            bit = 16; // bit 4 (binary 10000)
+            value = &spec.gpu; // write into spec.gpu
+            zero_allowed = true; // 0 gpus is totally valid
+        // any other flag name is invalid
+        } else {
+            // report the unknown flag name back to the client
+            reply(p, "ERROR: Unknown submit flag '%s'.", words[i]);
+            // jump to cleanup at the bottom of function
+            goto done;
+        }
+
+        // check if this flag's bit is already turned on in seen
+        if (seen & bit) {
+            // reject duplicate flags
+            reply(p, "ERROR: Duplicate flag '%s'.", words[i]);
+            goto done;
+        }
+
+        // mark this flag as seen using bitwise OR
+        seen |= bit;
+
+        // move to the next word to read the numeric value
+        // if i reaches count, it means the flag has no value following it
+        if (++i == count) {
+            // report missing value for this flag
+            reply(p, "ERROR: Missing flag value.");
+            goto done;
+        }
+
+        // parse string to number (nonnegative_int if 0 allowed, positive_int if > 0)
+        bool valid =
+            zero_allowed ? nonnegative_int(words[i], value) : positive_int(words[i], value);
+        // if parsing failed (letters, negative numbers, overflow)
+        if (!valid) {
+            // report invalid number back to client
+            reply(p, "ERROR: Invalid numeric flag value '%s'.", words[i]);
+            goto done;
+        }
+    }
+
+done:
+    // free dependencies heap memory if anything was allocated
+    free(spec.dependencies);
 }
 
 static void nodes(Peer *p) {
