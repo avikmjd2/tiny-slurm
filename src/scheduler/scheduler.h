@@ -145,5 +145,7 @@ Job *find_job(Scheduler *s, int id);
 size_t queued_count(Scheduler *s);
 void worker_usage(Scheduler *s, Worker *w, int *cores, int *ram, int *gpu, int *jobs);
 void worker_transition(Scheduler *s, Worker *w, WorkerState state, const char *reason);
+void reply(Peer *p, const char *format, ...) __attribute__((format(printf, 2, 3)));
+void handle_command(Peer *p, const char *command);
 
 #endif

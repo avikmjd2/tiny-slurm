@@ -179,3 +179,15 @@ void scheduler_cleanup(Scheduler *s){
         free(a);
     }
 }
+
+// format and send a response message back to the client peer
+void reply(Peer *p, const char *format, ...) {
+    char text[8192];
+    va_list args;
+    va_start(args, format);
+    // format response text safely into the buffer
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    // queue the formatted response frame
+    connection_text(&p->connection, M_RESPONSE, text);
+}

@@ -334,8 +334,18 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
     }
     // handle an existing client
     if(p->role == 1){
-        // B: M_COMMAND and M_UNFOLLOW 
-        message->bad = true;
+        // client command message
+        if(type == M_COMMAND){
+            char command[16384];
+            // read the raw command text
+            get_text(message, command, sizeof(command));
+            // if read successfully, forward to command dispatcher
+            if(buffer_done(message))
+                handle_command(p, command);
+        }else{
+            // reject any invalid message type from client
+            message->bad = true;
+        }
         return;
     }
     // handle a dead worker
