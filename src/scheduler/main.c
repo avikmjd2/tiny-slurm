@@ -454,10 +454,22 @@ int main(int argc, char **argv) {
                 continue;
             }
 
-            // if its worker, make its refernce to the peer null
+            // If its a worker disconnecting, check if it finished draining
             if(p->worker){
-                p->worker->peer = NULL;
-                log_line("SCHEDULER","Worker %d disconnected (%s)",p->worker->id,worker_state_name(p->worker->state));
+                Worker *w = p->worker; // get the worker attached to this peer
+                int cores, ram, gpu, jobs; // worker_usage fills all four, we only need the job count here
+                worker_usage(&s, w, &cores, &ram, &gpu, &jobs); // count jobs still running on this worker
+                w->peer = NULL; // clear its connection before freeing the peer below
+
+                // Its a clean exit if it asked to drain, has no jobs left and wasnt already marked DEAD
+                if(w->draining && !jobs && w->state != DEAD){
+                    w->departed = true; // keep the worker record but skip it in quota totals and heartbeat checks
+                    // Log that it finished draining and theres no job to rescue
+                    log_line("SCHEDULER", "Worker %d finished draining and left the cluster (no jobs to rescue)", w->id);
+                }else{
+                    // For other disconnects log the workers current state
+                    log_line("SCHEDULER", "Worker %d disconnected (%s)", w->id, worker_state_name(w->state));
+                }
             }else if(p->role == 1)
                 log_line("SCHEDULER", "Client '%s' disconnected", p->user);
             // Update the pointer thats pointing on this peer, to point to the next peer directly

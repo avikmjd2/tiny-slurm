@@ -35,7 +35,8 @@ static bool quota_skip(Scheduler *s, Job *j){
     // start clusters total core count at 0
     int64_t total = 0;
     for(Worker *w = s->workers; w; w = w->next){
-        if(w->state != DEAD)
+        // Count cores from workers that havent died or left after draining
+        if(w->state != DEAD && !w->departed)
             total += w->cores;
     }
     // Check whether this jobs owner holds half or less
@@ -154,9 +155,9 @@ void scheduler_timers(Scheduler *s){
             continue;
         int c, r, g, jobs;
         worker_usage(s, w, &c, &r, &g, &jobs);
-        // worker previously asked to drain, workers connection is gone, scheduler sees zero jobs runnning on it
-        if(w->draining && !w->peer && !jobs)
-            continue;
+        // Skip if it was marked departed or it drained, disconnected and has no jobs left
+        if(w->departed || (w->draining && !w->peer && !jobs))
+            continue; // a clean exit shouldnt count as a missed heartbeat
         double silent = now - w->heartbeat_at;
         if(silent >= 6.3){
             worker_transition(s, w, DEAD, "3 missed heartbeats");
