@@ -136,6 +136,60 @@ static bool read_username(char *out, size_t capacity) {
     return true;
 }
 
+// handle incoming messages from the scheduler
+static void client_message(void *context, uint32_t type, Buffer *message) {
+    Client *c = context;
+    // record the timestamp of the latest message received
+    c->last_received = monotime();
+
+    // raw log stream from a running job
+    if (type == M_LOG) {
+        // read the job id
+        (void)get_u32(message);
+        size_t size;
+        // get the output bytes chunk
+        const unsigned char *data = get_blob(message, &size);
+        // write raw logs directly to stdout
+        if (buffer_done(message) && size) {
+            fwrite(data, 1, size, stdout);
+            fflush(stdout);
+        }
+        return;
+    }
+
+    char text[16384];
+    // extract message text
+    get_text(message, text, sizeof(text));
+    if (!buffer_done(message))
+        return;
+
+    // login confirmed by scheduler
+    if (type == M_WELCOME) {
+        c->logged_in = true;
+        printf("[Client] Connected to Scheduler.\nLogged in as %s.\n", text);
+        prompt(c);
+    // asynchronous state update or event
+    } else if (type == M_EVENT) {
+        printf("\n[Event] %s\n", text);
+        prompt(c);
+    // synchronous reply to a command
+    } else if (type == M_RESPONSE) {
+        printf("[Client] %s\n", text);
+        // stop following logs if there was an error
+        if (!strncmp(text, "ERROR:", 6))
+            c->following = false;
+        prompt(c);
+    // follow stream completed or cancelled
+    } else if (type == M_FOLLOW_END) {
+        c->following = false;
+        printf("\n%s\n", text);
+        prompt(c);
+    // unknown message type; flag error to close connection
+    } else
+        message->bad = true;
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
 
     // no socket yet, default discovery port, other fields zeroed
