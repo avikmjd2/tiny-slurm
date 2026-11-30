@@ -17,6 +17,51 @@ static int ordered_jobs(const void *left, const void *right){
     return (a->id > b->id) - (a->id < b->id);
 }
 
+// Count what one user already holds
+// Take the scheduler  and user name and returns that users core count
+static int64_t user_cores(Scheduler *s, const char *user){
+    int64_t cores = 0;
+    // iterate over all the running jobs for this user
+    for(Job *j = s->jobs; j != NULL; j = j->next){
+        if(j->state == RUNNING && !strcmp(j->user, user))
+            cores += j->spec.cores;
+    }
+    return cores;
+}
+
+// Decide whether to skip one queued job
+// Returns true if this queued job should be skipped for the current pass
+static bool quota_skip(Scheduler *s, Job *j){
+    // start clusters total core count at 0
+    int64_t total = 0;
+    for(Worker *w = s->workers; w; w = w->next){
+        if(w->state != DEAD)
+            total += w->cores;
+    }
+    // Check whether this jobs owner holds half or less
+    if(user_cores(s, j->user) * 2 <= total){
+        // clear the previous skip record and let this job proceed to worker matching
+        // qouta_favoured_job holds the id of job which most recently let to this job ebing skipped
+        j->quota_favored_job = 0;
+        return false;
+    }
+    // if current owner is over qouta
+    // Look through job list for someone else whos waiting
+    for(Job *other = s->jobs; other != NULL; other = other->next){
+        // queued, belongs to diff user, and that user holds less than half
+        if(other->state == QUEUED && strcmp(other->user, j->user) && user_cores(s, other->user) * 2 <= total){
+            // log why j is being skipped only if this is a different job from the previous one which caused this skip
+            if(j->quota_favored_job != other->id){
+                log_line("SCHEDULER","Skipping Job %d (user %s, quota exceeded) in favor of Job %d (user %s)",j->id,j->user,other->id,other->user);
+            }
+            j->quota_favored_job = other->id;
+            return true;
+        }
+    }
+    j->quota_favored_job = 0;
+    return false;
+}
+    
 // Checks whether one worker can take a job
 static bool qualifies(Scheduler *s, Worker *w, Job *j) {
     if(w->state != ALIVE || !w->peer || w->peer->connection.failed)
@@ -141,6 +186,10 @@ void scheduling_pass(Scheduler *s){
 
     for(i = 0; i < n; i++){
         Job *j = ordered[i];
+
+        // Add a fair share check, skip the over qouta users job in favour of others
+        if(quota_skip(s, j))
+            continue;
 
         // Updated to find the best qualifying job
         // Most preferred is one with least CPU load, then least number, then lower id
