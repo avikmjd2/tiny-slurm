@@ -238,6 +238,8 @@ static void receive_result(Peer *p, Buffer *message){
 
     // clears the pending stop request
     j->stopping = STOP_NONE;
+
+    resolve_dependencies(p->scheduler);
 }
 
 // Reads the current time once, then updates the workers state
@@ -391,6 +393,8 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
 }
 
 void scheduling_pass(Scheduler *s){
+    resolve_dependencies(s);
+
     // Count the queued jobs
     size_t n = 0;
     for(Job *j = s->jobs; j != NULL; j = j->next){

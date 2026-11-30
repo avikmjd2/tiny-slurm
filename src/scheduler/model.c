@@ -191,3 +191,41 @@ void reply(Peer *p, const char *format, ...) {
     // queue the formatted response frame
     connection_text(&p->connection, M_RESPONSE, text);
 }
+
+
+// what to do with jobs in waiting (waiting job becomes queued when all its dependencies are complete or cancelled when any dependencies fail)
+// Takes scheduler as ip to inspect and update the job list
+void resolve_dependencies(Scheduler *s){
+    bool changed; // track whether this scan changed any jobs state
+    do{
+        // Reset the flag
+        changed = false;
+        for(Job *j = s->jobs; j != NULL; j = j->next){
+            // Skip not waiting jobs
+            if(j->state != WAITING)
+                continue;
+            // Start by assuming every dependency is ready and none have failed
+            bool ready = true;
+            bool failed = false;
+            // Check each dependency id stored on this job
+            for(size_t i = 0; i < j->spec.dependency_count; i++){
+                Job *dependency = find_job(s, j->spec.dependencies[i]);
+                // Mark it failed, if refrenenced job is missing or has ended in a state other than COMPLETED
+                if(!dependency || (job_terminal(dependency) && dependency->state != COMPLETED))
+                    failed = true;
+                // Mark it not ready, if its not yet completed
+                if(!dependency || dependency->state != COMPLETED)
+                    ready = false;
+                // Dependency thats still running has failed = false and ready = false
+            }
+
+            if(failed){
+                job_transition(s, j, CANCELLED, "Dependency failed or was cancelled");
+                changed = true;
+            }else if(ready){
+                job_transition(s, j, QUEUED, "All dependencies completed");
+                changed = true;
+            }
+        }
+    }while(changed); // Scan again after any state change
+}
