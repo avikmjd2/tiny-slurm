@@ -218,11 +218,23 @@ void scheduling_pass(Scheduler *s){
         if(quota_skip(s, j))
             continue;
 
+        // Check if any other worker qualifies other than the migrated from to decide whether to skip it or not
+        bool alternative = false;
+        if(j->migrated_from){
+            for(Worker *w = s->workers; w; w = w->next){
+                if(w->id != j->migrated_from && qualifies(s, w, j)){
+                    alternative = true;
+                    break;
+                }
+            }
+        }
+
         // Updated to find the best qualifying job
         // Most preferred is one with least CPU load, then least number, then lower id
         Worker *best = NULL, *runner_up = NULL;
         for(Worker *w = s->workers; w; w = w->next){
-            if(!qualifies(s, w, j))
+            // old worker stays qualified only if its the only one that fits
+            if(!qualifies(s, w, j) || (alternative && w->id == j->migrated_from))
                 continue;
             if(!best)
                 best = w;
@@ -263,6 +275,7 @@ void scheduling_pass(Scheduler *s){
 
         // prepare and send the assignment
         j->worker = best;
+        j->migrated_from = 0; // clear the source ID once the placement succedd so it doesnt affect the later retries
         j->generation++;
         j->pid = 0;
         j->stopping = STOP_NONE;
