@@ -264,6 +264,11 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
         if(buffer_done(message) && j){ // if valid report, log it
             j->pid = pid;
             log_line("SCHEDULER", "Job %d started on Worker %d (PID %d)", j->id, p->worker->id, pid);
+            // Walks the scheduler’s job list looking for any jobs held for the one that just started
+            for(Job *held = s->jobs; held != NULL; held = held->next){
+                if(held->hold_for == j->id)
+                    held->hold_for = 0;
+            }
         }
         break;
     }

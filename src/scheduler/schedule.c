@@ -133,7 +133,7 @@ static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **r
         *reason = "binary cached vs not cached within the same idle/busy group";
         return has_binary_a;
     }
-    
+
     if(a->cpu != b->cpu){
         *reason = "lower CPU load";
         return a->cpu < b->cpu;
@@ -203,6 +203,17 @@ void scheduling_pass(Scheduler *s){
     for(i = 0; i < n; i++){
         Job *j = ordered[i];
 
+        // A preempted job goes back in the queue 
+        // This prevents it from taking the resources it just freed while urgent job is still waiting to start
+        if(j->hold_for){ // Check if this job is held for another job 
+            Job *urgent = find_job(s, j->hold_for); // Look up the urgent job that caused this hold
+            // Keep the hold if: 1) urgent job exists 2) it hasnt reached a final state 3) it hasnt confirmed that its started
+            // non zero pid means the worker reported that it has launched the job
+            if(urgent && !job_terminal(urgent) && !(urgent->state == RUNNING && urgent->pid))
+                continue;
+            j->hold_for = 0; // otherwise clear the hold
+        }
+
         // Add a fair share check, skip the over qouta users job in favour of others
         if(quota_skip(s, j))
             continue;
@@ -227,6 +238,14 @@ void scheduling_pass(Scheduler *s){
         }
         // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
         if(!best){
+            // j->effective priority = Scheduler uses to sort the jobs (for fifo contant 1, for priority its intial after aging)
+            // j->spec.priority = same as above for priority, for fifo its jobs original priority
+            int sort_key = j->effective_priority; // Save the value scheduler used to sort this job (In PRIORITY, its priority, in FIFO its 1)
+            j->effective_priority = s->priority?sort_key : j->spec.priority; // temporarily change the priority to this (for priority its same, for fifo its spec one)
+            // helper, looks for job for preemption, if it finds a victim, it sets hold_for to this urgent jobs id and requests that their workers stop them
+            // Resources become free when workers report that the victims have stopped
+            try_preemption(s, j); 
+            j->effective_priority = sort_key; // restore the old priority
             if(!s->priority)
                 break;
             continue;
