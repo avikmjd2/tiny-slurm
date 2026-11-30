@@ -129,8 +129,8 @@ static void receive_result(Peer *p, Buffer *message){
     // Decide whether the job is finished or should go back in queue
 
     // A stop request can cross the worker's result in flight
-    if(j->stopping != STOP_NONE) // does scheduler have a pending stop request for this job
-        reason = j->stopping; // replace reason from workers report with schedulers pending reason
+    if(j->stopping == STOP_CANCEL && (reason == STOP_PREEMPT || reason == STOP_MIGRATE)) // does scheduler have a pending stop request for this job
+        reason = STOP_CANCEL; // replace reason from workers report with schedulers pending reason
 
     if(reason == STOP_CANCEL){ // if the job was cancelled
         if(!*j->diagnosis)
