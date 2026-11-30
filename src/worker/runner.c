@@ -83,7 +83,7 @@ static void fail_setup(Run *run, const char *operation)
     run->exit_status = 126 << 8;
 }
 
-static void child_exec(Run* run, const char* program)
+static void child_exec(WorkerRuntime* w, Run* run, const char* program)
 {
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
@@ -116,6 +116,29 @@ static void child_exec(Run* run, const char* program)
 
     if(chdir(run->directory))
     child_error("chdir");
+
+    if(w->root)
+    {
+        char checkpoint[PATH_MAX];
+        if(!job_path(run,"checkpoint",checkpoint))
+        {
+            errno = ENAMETOOLONG;
+            child_error("job path");
+        }
+        if(chown(run->directory,w->job_uid,w->job_gid) || chown(output, w->job_uid, w->job_gid) ||
+            chown(checkpoint, w->job_uid, w->job_gid)) child_error("chown job directory");
+
+        if(setgroups(0,NULL)||setgid(w->job_gid)||setuid(w->job_uid))
+        child_error("drop privileges");
+
+        if (setuid(0) == 0)
+        {
+            errno = EPERM;
+            child_error("privileges were not dropped");
+        }
+
+
+    }
 
     char *arguments[] = {(char*)program,NULL};
     execvp(program,arguments);
@@ -187,7 +210,7 @@ void run_start(WorkerRuntime* w, Run* run)
     {
         close(status[0]); //close read end
         setup_fd = status[1];
-        child_exec(run, run->command);
+        child_exec(w,run, run->command);
     }
 
     close(status[1]); //close write end
