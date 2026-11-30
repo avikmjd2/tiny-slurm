@@ -74,105 +74,286 @@ static bool parse_dependencies(Peer *p, JobSpec *spec, char *list){
 
 // parse submit command arguments, check resources and enforce queue limits
 static void submit(Peer *p, int count, char **words) {
+    // get the scheduler pointer from the client peer connection
     Scheduler *s = p->scheduler;
 
     // zero initialize job spec so optional fields like gpu default to 0
+    // this also sets pointer fields (dependencies and artifact) to NULL
     JobSpec spec = {0};
 
-    // bitmask to track which required flags have been seen
+    // bitmask to track which resource flags have been seen so far:
+    // bit 1 (1 << 0 = 1):  -cores  (required)
+    // bit 2 (1 << 1 = 2):  -ram    (required)
+    // bit 3 (1 << 2 = 4):  -time   (required)
+    // bit 4 (1 << 3 = 8):  -prio   (required)
+    // bit 5 (1 << 4 = 16): -gpu    (optional)
     unsigned seen = 0;
 
-    // check that the executable path is provided and fits in buffer
+    // validate the executable path argument:
+    // 1. count < 2: user only ran "submit" with no executable given
+    // 2. !*words[1]: user provided an empty string ""
+    // 3. strlen(words[1]) >= sizeof(spec.command): path exceeds 1023 bytes
+    // (spec.command is 1024 bytes, so max 1023 characters plus null byte)
     if (count < 2 || !*words[1] || strlen(words[1]) >= sizeof(spec.command)) {
+        // notify the client that an executable path is required and fits 1023 bytes
         reply(p, "ERROR: submit requires an executable path (at most 1023 bytes).");
         return;
     }
 
-    // store the executable path
+    // copy the executable path safely into spec.command buffer
     snprintf(spec.command, sizeof(spec.command), "%s", words[1]);
 
-    // loop through the flag arguments starting from words[2]
+    // loop through all subsequent flag arguments starting at index 2
     for (int i = 2; i < count; i++) {
+        // bit value for this particular flag in the bitmask
         unsigned bit = 0;
+        // pointer to the integer field inside spec to be populated
         int *value = NULL;
+        // flag for whether 0 is accepted as a valid number (only for -gpu)
         bool zero_allowed = false;
 
-        // match -cores flag
+        // check if current argument matches the -cores flag
         if (!strcmp(words[i], "-cores")) {
-            bit = 1; // bit 0 (binary 00001)
-            value = &spec.cores; // write into spec.cores
-        // match -ram flag
+            bit = 1;
+            value = &spec.cores;
         } else if (!strcmp(words[i], "-ram")) {
-            bit = 2; // bit 1 (binary 00010)
-            value = &spec.ram; // write into spec.ram
-        // match -time flag
+            bit = 2;
+            value = &spec.ram;
         } else if (!strcmp(words[i], "-time")) {
-            bit = 4; // bit 2 (binary 00100)
-            value = &spec.seconds; // write into spec.seconds
-        // match -prio flag
+            bit = 4;
+            value = &spec.seconds;
         } else if (!strcmp(words[i], "-prio")) {
-            bit = 8; // bit 3 (binary 01000)
-            value = &spec.priority; // write into spec.priority
-        // match optional -gpu flag
+            bit = 8;
+            value = &spec.priority;
         } else if (!strcmp(words[i], "-gpu")) {
-            bit = 16; // bit 4 (binary 10000)
-            value = &spec.gpu; // write into spec.gpu
-            zero_allowed = true; // 0 gpus is totally valid
-        // any other flag name is invalid
+            bit = 16;
+            value = &spec.gpu;
+            // gpu is optional and allowed to be 0
+            zero_allowed = true;
         } else {
-            // report the unknown flag name back to the client
+            // reject any unrecognized flag
             reply(p, "ERROR: Unknown submit flag '%s'.", words[i]);
-            // jump to cleanup at the bottom of function
             goto done;
         }
 
-        // check if this flag's bit is already turned on in seen
+        // check if this flag was already specified
         if (seen & bit) {
-            // reject duplicate flags
             reply(p, "ERROR: Duplicate flag '%s'.", words[i]);
             goto done;
         }
 
-        // mark this flag as seen using bitwise OR
+        // record that this flag has been seen
         seen |= bit;
 
-        // move to the next word to read the numeric value
-        // if i reaches count, it means the flag has no value following it
+        // advance to the next token to read the numeric value
+        // if ++i == count, the flag was given at the end of the line with no value
         if (++i == count) {
-            // report missing value for this flag
+            // report that the flag is missing its value
             reply(p, "ERROR: Missing flag value.");
             goto done;
         }
 
-        // parse string to number (nonnegative_int if 0 allowed, positive_int if > 0)
+        // parse string to number:
+        // if zero_allowed is true, use nonnegative_int (>= 0)
+        // otherwise use positive_int (>= 1)
         bool valid =
             zero_allowed ? nonnegative_int(words[i], value) : positive_int(words[i], value);
-        // if parsing failed (letters, negative numbers, overflow)
+        // check if parsing failed (non-digits, negative numbers, overflow)
         if (!valid) {
-            // report invalid number back to client
+            // report invalid numeric value to client
             reply(p, "ERROR: Invalid numeric flag value '%s'.", words[i]);
             goto done;
         }
     }
 
+    // verify that all 4 required flags were provided:
+    // required flags are: -cores (1) + -ram (2) + -time (4) + -prio (8) = 15 (binary 01111)
+    // (seen & 15) != 15 checks if any required bit is missing
+    // also verify priority is at most 3 (positive_int already checked >= 1, so allowed is 1, 2, 3)
+    if ((seen & 15) != 15 || spec.priority > 3) {
+        // report missing required flags or bad priority range
+        reply(p, "ERROR: Required: -cores N -ram MB -time SEC -prio 1|2|3 (positive integers).");
+        goto done;
+    }
+
+    // enforce scheduler queue admission limit:
+    // queued_count(s) counts all jobs currently in QUEUED or WAITING states
+    // QUEUE_CAPACITY is 1024; at capacity, we reject immediately without creating a job
+    if (queued_count(s) >= QUEUE_CAPACITY) {
+        // immediately reject submission and tell user to try again later
+        reply(p, "QUEUE_FULL: Job queue is full (capacity 1024). Try again later.");
+        goto done;
+    }
+
+    // read and cache executable binary if it is a file path, or NULL if system command
+    // this ensures future edits to the binary file on disk do not alter this submitted job
+    spec.artifact = load_artifact(s, spec.command);
+
+    // allocate a new Job struct, assign next sequential ID, and set initial state to QUEUED
+    // also logs: "Job <id> SUBMITTED by <user>"
+    Job *j = create_job(s, &spec, p->user);
+
+    // send success reply to client with the initial state (QUEUED) and assigned job ID
+    reply(p, "Job submitted (%s). Job ID assigned: %d", job_state_name(j->state), j->id);
+
 done:
-    // free dependencies heap memory if anything was allocated
+    // clean up dependencies heap memory if anything was allocated
+    // (spec.dependencies is NULL in M1, but this guarantees clean cleanup on all exit paths)
     free(spec.dependencies);
 }
 
+// display cluster worker status including resource capacity and utilization
 static void nodes(Peer *p) {
-    (void)p;
+    // print table header with columns matching the specification
+    // %% escapes to a single '%' in printf
+    reply(p,
+          "--- Cluster Status ---\nID  Status  Cores (Free/Total)  RAM MB (Free/Total)  GPU "
+          "(Free/Total)  Jobs  CPU%%");
+
+    // iterate through all registered workers in the scheduler's linked list
+    for (Worker *w = p->scheduler->workers; w; w = w->next) {
+        // variables to receive current resource usage from running jobs
+        int cores, ram, gpu, jobs;
+
+        // derive live allocated resources across all jobs running on this worker
+        // free resources are calculated dynamically to prevent drift
+        worker_usage(p->scheduler, w, &cores, &ram, &gpu, &jobs);
+
+        // format and send one line per worker:
+        // w->id: worker integer id (starts at 1001)
+        // worker_state_name: string representation of state (ALIVE, SUSPECTED, etc.)
+        // free/total cores, ram, gpu
+        // jobs: count of active running jobs
+        // w->cpu: CPU load percentage reported in worker heartbeat
+        reply(p,
+              "%d  %s  %d/%d  %d/%d  %d/%d  %d  %.1f%%",
+              w->id,
+              worker_state_name(w->state),
+              w->cores - cores,
+              w->cores,
+              w->ram - ram,
+              w->ram,
+              w->gpu - gpu,
+              w->gpu,
+              jobs,
+              w->cpu);
+    }
 }
 
+// display full diagnostic and telemetry details for a specific job
 static void status(Peer *p, Job *j) {
-    (void)p;
-    (void)j;
+    // buffer to format which worker currently hosts this job
+    char assigned[64];
+
+    // check if job has been assigned to a worker node
+    if (j->worker)
+        // format worker id (e.g. "Worker 1001")
+        snprintf(assigned, sizeof(assigned), "Worker %d", j->worker->id);
+    else
+        // display "None" if job is still QUEUED or WAITING
+        snprintf(assigned, sizeof(assigned), "None");
+
+    // send primary multiline status block:
+    // - basic metadata: ID, state, user, command, assigned node
+    // - requested resources: cores, ram, gpu, time limit, priority
+    // - attempt count out of MAX_ATTEMPTS (retry limit)
+    // - memory telemetry: current RAM and peak RAM converted from bytes to MB
+    // - performance stats: page faults and CPU execution time in seconds
+    // - scheduling attributes: group ID and preemption flag
+    // - diagnosis: failure explanation or "None"
+    reply(p,
+          "Job %d [%s]\n  User: %s\n  Command: %s\n  Assigned to: %s\n  Resources: %d cores, %dMB "
+          "RAM, %d GPU; time %ds; priority %d\n  Attempt: %d/%d\n  Current RAM: %.2fMB / %dMB "
+          "Limit\n  Peak RAM: %.2fMB\n  Page Faults: %llu\n  CPU Time: %.3fs\n  Group: %d; "
+          "Preemptible: %s\n  Diagnosis: %s",
+          j->id,
+          job_state_name(j->state),
+          j->user,
+          j->spec.command,
+          assigned,
+          j->spec.cores,
+          j->spec.ram,
+          j->spec.gpu,
+          j->spec.seconds,
+          j->spec.priority,
+          j->attempts,
+          MAX_ATTEMPTS,
+          j->ram / 1048576.0,
+          j->spec.ram,
+          j->peak_ram / 1048576.0,
+          (unsigned long long)j->faults,
+          j->cpu_ms / 1000.0,
+          j->spec.group,
+          j->spec.preemptible ? "yes" : "no",
+          *j->diagnosis ? j->diagnosis : "None");
+
+    // report checkpoint status if this job has saved any checkpoints
+    if (j->checkpoint_number)
+        // print checkpoint sequence number, data size in bytes, and age in seconds
+        reply(p,
+              "  Checkpoint: #%u, %zu bytes, age %.1fs",
+              j->checkpoint_number,
+              j->checkpoint.len,
+              monotime() - j->checkpoint_at);
+    else
+        // print "Checkpoint: None" if no checkpoint was created
+        reply(p, "  Checkpoint: None");
+
+    // list job dependencies if the job depends on other jobs
+    if (j->spec.dependency_count) {
+        reply(p, "  Dependencies:");
+        // loop through each prerequisite job ID in the dependency list
+        for (size_t i = 0; i < j->spec.dependency_count; i++)
+            reply(p, "    Job %d", j->spec.dependencies[i]);
+    }
 }
 
+// stream buffered job output and optionally follow live log updates
 static void logs(Peer *p, Job *j, bool follow) {
-    (void)p;
-    (void)j;
-    (void)follow;
+    // send header showing job id and number of retained output bytes
+    reply(p, "--- Job %d output (last %zu bytes) ---", j->id, j->output.len);
+
+    // construct binary message buffer for log frame
+    Buffer b = {0};
+
+    // pack 32-bit job ID
+    put_u32(&b, j->id);
+
+    // pack raw binary output bytes retained in circular buffer (up to 64KB)
+    // binary blob preserves NUL bytes and non-UTF8 binary data safely
+    put_blob(&b, j->output.data, j->output.len);
+
+    // send M_LOG message frame to client connection
+    connection_send(&p->connection, M_LOG, &b);
+
+    // clean up temporary message buffer
+    buffer_free(&b);
+
+    // handle live following if -f flag was requested
+    if (follow) {
+        // mark this client peer as following this job's ID
+        p->following = j->id;
+
+        // log following action to scheduler log file
+        log_line("SCHEDULER", "Client '%s' following Job %d logs", p->user, j->id);
+
+        // check if job has already reached a finished/terminal state
+        if (job_terminal(j)) {
+            // format follow completion footer message
+            char footer[128];
+            snprintf(footer,
+                     sizeof(footer),
+                     "-- Job %d finished (%s) --",
+                     j->id,
+                     job_state_name(j->state));
+
+            // send follow termination frame to client so it stops waiting
+            connection_text(&p->connection, M_FOLLOW_END, footer);
+
+            // reset following state back to 0
+            p->following = 0;
+        }
+    }
 }
 
 // dispatch client command lines to appropriate handlers
