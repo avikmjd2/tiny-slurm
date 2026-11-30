@@ -1,0 +1,196 @@
+#include "scheduler/scheduler.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Decide which job comes first
+// function for qsort on Job*
+static int ordered_jobs(const void *left, const void *right){
+
+    const Job *a = *(Job *const *)left, *b = *(Job *const *)right;
+
+    // Check first by priority (even in fifo, since priority is same there), smaller first
+    if(a->effective_priority != b->effective_priority)
+        return a->effective_priority - b->effective_priority;
+
+    // Sort by job id second fifo
+    return (a->id > b->id) - (a->id < b->id);
+}
+
+// Checks whether one worker can take a job
+static bool qualifies(Scheduler *s, Worker *w, Job *j) {
+    if(w->state != ALIVE || !w->peer || w->peer->connection.failed)
+        return false;
+    int cores, ram, gpu, jobs;
+    // Get its core details
+    worker_usage(s, w, &cores, &ram, &gpu, &jobs);
+
+    return j->spec.cores <= w->cores - cores && j->spec.ram <= w->ram - ram && j->spec.gpu <= w->gpu - gpu;
+}
+
+// Loop through the jobs and rescue the ones running on this worker
+static void rescue_jobs(Scheduler *s, Worker *w){
+    for(Job *j = s->jobs; j; j = j->next){
+        if(j->state != RUNNING || j->worker != w)
+            continue;
+        // Clear the worker pointer and pid
+        j->worker = NULL;
+        j->pid = 0;
+        // Check why the job was running or stopping
+
+        // user requested cancellation, mark it cancelled
+        if(j->stopping == STOP_CANCEL){
+            job_transition(s, j, CANCELLED, j->diagnosis);
+            continue;
+        }
+        // Job was being preempted or migrated
+        if(j->stopping == STOP_PREEMPT || j->stopping == STOP_MIGRATE){
+            // Put it back in Queue without charging a retry
+            if(j->stopping == STOP_MIGRATE)
+            // For migration, remember worker it came from
+                j->migrated_from = w->id;
+            j->stopping = STOP_NONE;
+            job_transition(s, j, QUEUED, "Worker lost during requested stop; no retry charged");
+            continue;
+        }
+        // if worker died during normal run, mark job lost
+        job_transition(s, j, LOST, "Worker declared DEAD");
+        // if attempts used up
+        if(j->attempts >= MAX_ATTEMPTS){
+            snprintf(j->diagnosis,sizeof(j->diagnosis),"Retry limit exceeded after %d attempts",MAX_ATTEMPTS);
+            // Mark it failed permanent
+            job_transition(s, j, FAILED_PERMANENT, j->diagnosis);
+        }else{ // if attempts remain requeue the job
+            j->attempts++;
+            job_transition(s, j, QUEUED, "Retry after worker failure; latest checkpoint retained");
+        }
+    }
+}
+
+// Compare two workers
+static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **reason){
+    int ac, ar, ag, an, bc, br, bg, bn;
+    worker_usage(s, a, &ac, &ar, &ag, &an);
+    worker_usage(s, b, &bc, &br, &bg, &bn);
+    (void)j;
+    if(a->cpu != b->cpu){
+        *reason = "lower CPU load";
+        return a->cpu < b->cpu;
+    }
+    if(an != bn){
+        *reason = "fewer running jobs";
+        return an < bn;
+    }
+    *reason = "equal load and job count; lower worker ID";
+    return a->id < b->id;
+}
+
+// Reads the current time once, then updates the workers state
+void scheduler_timers(Scheduler *s){
+    double now = monotime();
+    for(Worker *w = s->workers; w; w = w->next){
+        if(w->state == DEAD)
+            continue;
+        int c, r, g, jobs;
+        worker_usage(s, w, &c, &r, &g, &jobs);
+        // worker previously asked to drain, workers connection is gone, scheduler sees zero jobs runnning on it
+        if(w->draining && !w->peer && !jobs)
+            continue;
+        double silent = now - w->heartbeat_at;
+        if(silent >= 6.3){
+            worker_transition(s, w, DEAD, "3 missed heartbeats");
+            if(w->peer)
+                w->peer->connection.failed = true;
+            rescue_jobs(s, w);
+        }else if(silent >= 2.3){
+            worker_transition(s, w, SUSPECTED, "missed heartbeat");
+
+        }
+    }
+}
+
+void scheduling_pass(Scheduler *s){
+    resolve_dependencies(s);
+
+    // Count the queued jobs
+    size_t n = 0;
+    for(Job *j = s->jobs; j != NULL; j = j->next){
+        if(j->state == QUEUED)
+            n++;
+    }
+    if(!n)
+        return;
+    // build a temp array of pointers to these jobs
+    Job **ordered = xcalloc(n, sizeof(*ordered));
+    size_t i = 0;
+    double now = monotime();
+    for(Job *j = s->jobs; j; j = j->next){
+        if(j->state != QUEUED)
+            continue;
+        // Update the jobs priority, every 10 seconds decrease priority by 1, thus moving waiting job up
+        // In FiFo all jobs at 1
+        int aging = (int)((now - j->queued_at) / 10);
+        j->effective_priority = s->priority ? j->spec.priority - aging : 1;
+        if(j->effective_priority < 1)
+            j->effective_priority = 1;
+        ordered[i++] = j;
+    }
+
+    // Sort the jobs
+    qsort(ordered, n, sizeof(*ordered), ordered_jobs);
+
+    for(i = 0; i < n; i++){
+        Job *j = ordered[i];
+
+        // Updated to find the best qualifying job
+        // Most preferred is one with least CPU load, then least number, then lower id
+        Worker *best = NULL, *runner_up = NULL;
+        for(Worker *w = s->workers; w; w = w->next){
+            if(!qualifies(s, w, j))
+                continue;
+            if(!best)
+                best = w;
+            else{
+                const char *reason;
+                if (preferred(s, w, best, j, &reason)) {
+                    runner_up = best;
+                    best = w;
+                } else if (!runner_up || preferred(s, w, runner_up, j, &reason)) {
+                    runner_up = w;
+                }
+            }
+        }
+        // if did not find a fitting job, in Fifo stop here, in priority handle the later ones
+        if(!best){
+            if(!s->priority)
+                break;
+            continue;
+        }
+
+        // atleast one other worker qualified
+        if(runner_up){
+            const char *reason;
+            // Compare the two again to add reason to the log
+            preferred(s, best, runner_up, j, &reason);
+            log_line("SCHEDULER","Job %d -> Worker %d (chosen over %d: %s; CPU %.1f%% vs %.1f%%)",j->id,best->id,runner_up->id,reason,best->cpu,runner_up->cpu);
+        }else{
+            log_line("SCHEDULER", "Job %d -> Worker %d (only qualifying worker)", j->id, best->id);
+        }
+
+        // prepare and send the assignment
+        j->worker = best;
+        j->generation++;
+        j->pid = 0;
+        j->stopping = STOP_NONE;
+        j->ram = j->faults = j->cpu_ms = 0;
+        
+        char reason[128];
+        snprintf(reason,sizeof(reason),"Worker %d, attempt %d; checkpoint #%u",best->id,j->attempts,j->checkpoint_number);
+
+        // Change jobs state
+        job_transition(s, j, RUNNING, reason);
+        // send it
+        send_assignment(s, j, false);
+    }
+    free(ordered);
+}

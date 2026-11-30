@@ -146,6 +146,10 @@ size_t queued_count(Scheduler *s);
 void worker_usage(Scheduler *s, Worker *w, int *cores, int *ram, int *gpu, int *jobs);
 void worker_transition(Scheduler *s, Worker *w, WorkerState state, const char *reason);
 void resolve_dependencies(Scheduler *s);
+void scheduling_pass(Scheduler *s);
+void scheduler_timers(Scheduler *s);
+void job_transition(Scheduler *s, Job *j, JobState state, const char *reason);
+void send_assignment(Scheduler *s, Job *j, bool force_binary);
 void reply(Peer *p, const char *format, ...) __attribute__((format(printf, 2, 3)));
 void handle_command(Peer *p, const char *command);
 
