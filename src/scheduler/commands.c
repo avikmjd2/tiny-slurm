@@ -3,6 +3,75 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Takes the job specification being built and one Job id to add
+static void add_dependency(JobSpec *spec, int id){
+    // Walk the ids already in the dependencies array
+    for(size_t i = 0; i < spec->dependency_count; i++)
+        // Check if this id is already stored
+        if(spec->dependencies[i] == id)
+            return;
+    // Resize the array to hold one extra
+    int *ids = realloc(spec->dependencies, (spec->dependency_count + 1) * sizeof(int));
+    // Check realloc failure
+    if(!ids){
+        perror("realloc");
+        exit(1);
+    }
+    // Save the resized array back and add the dependency
+    spec->dependencies = ids;
+    spec->dependencies[spec->dependency_count++] = id;
+}
+
+// if user types -depends-on 2,g5 ,
+//  this finds the job2 and adds it
+// then finds every job in group 5
+// store those job ids once each
+// Takes the clients peer, the job spec to fill and the list text
+// true on succes, false on error
+static bool parse_dependencies(Peer *p, JobSpec *spec, char *list){
+    // Reject an empty list, a trailing comma or two commas in a row
+    if(!*list || *list == ',' || list[strlen(list) - 1] == ',' || strstr(list, ",,")){
+        reply(p, "ERROR: Invalid dependency list.");
+        return false;
+    }
+    // set up the pointer for strtok_r() to remember where it left off
+    char *save = NULL;
+    // Split the list at commas
+    for(char *token = strtok_r(list, ",", &save); token != NULL; token = strtok_r(NULL, ",", &save)){
+        bool group = token[0] == 'g'; // check if token starts with g
+        int id; // hold the number parsed from token
+        // Parse a positive  integer, skip the first letter in case starts with g
+        if(!positive_int(token + (group?1:0), &id)){
+            reply(p, "ERROR: Invalid dependency '%s'.", token);
+            return false;
+        }
+        // handles a single job ID
+        if(!group){
+            // look up the job id
+            if(!find_job(p->scheduler, id)){
+                reply(p, "ERROR: Unknown dependency Job %d.", id);
+                return false;
+            }
+            // Save it to dependeccy list
+            add_dependency(spec, id);
+        }else{ // Start the group branch
+            bool found = false; // track whether any job belongs to the group
+            for(Job *j = p->scheduler->jobs; j != NULL; j = j->next){
+                if(j->spec.group == id){
+                    add_dependency(spec, j->id);
+                    found = true;
+                }
+            }
+            // in case no job matched the group
+            if(!found){
+                reply(p, "ERROR: Unknown dependency group g%d.", id);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // stubs for commands implemented in later commits
 static void submit(Peer *p, int count, char **words) {
     (void)p;
