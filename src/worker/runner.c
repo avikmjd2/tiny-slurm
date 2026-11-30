@@ -167,7 +167,7 @@ void run_start(WorkerRuntime* w, Run* run)
     }
 
     int status[2];
-    if(pipe(status)|| fcntl(status[0], F_SETFD, FD_CLOEXEC) || fcntl(status[1], F_SETFD, FD_CLOEXEC))
+    if(pipe(status)|| fcntl(status[0], F_SETFD, FD_CLOEXEC) || fcntl(status[1], F_SETFD, FD_CLOEXEC))// close the read and write end if sucessfull exec
     {
         fail_setup(run,"pipe");
         return;
@@ -223,4 +223,142 @@ void run_start(WorkerRuntime* w, Run* run)
     buffer_free(&b);
     log_line(w->tag, "Job %d ASSIGNED -> RUNNING (PID %d, directory %s)", run->id, (int)child, run->directory);
 
+}
+
+static bool send_output(WorkerRuntime* w, Run* run)
+{
+    if (run->output_fd < 0)
+    return true;
+
+    unsigned char data[65536];
+    size_t budget = 1024 * 1024;
+
+    while(budget && w->connection.output.len-w->connection.sent < 4u*1024u*1024u)
+    {
+        ssize_t n = pread(run->output_fd,data,sizeof(data), run->output_offset);
+        if (n<0 && errno == EINTR)
+        continue;
+        if (n <= 0)
+        return true;
+
+        Buffer b = {0};
+        put_u32(&b,(uint32_t)run->id);
+        put_u32(&b,(uint32_t)run->generation);
+        put_blob(&b,data,(size_t)n);
+        connection_send(&w->connection,M_OUTPUT,&b);
+        buffer_free(&b);
+        run->output_offset+=n;
+        budget = budget > (size_t)n ? budget-(size_t)n : 0;
+    }
+    return false;
+
+}
+
+static void diagnosis(Run *run, char *out, size_t size, bool *success)
+{
+    *success=false;
+    if(*run->error)
+    {
+        snprintf(out, size, "%s", run->error);
+        return;
+    }
+    if (WIFEXITED(run->exit_status))
+    {
+        int code = WEXITSTATUS(run->exit_status);
+        *success = code==0;
+        if (!code)
+        snprintf(out, size, "Completed successfully (exit code 0)");
+        else
+        snprintf(out, size, "Exited with code %d", code);
+    }
+    else if (WIFSIGNALED(run->exit_status))
+    snprintf(out, size, "Terminated by signal %d", WTERMSIG(run->exit_status));
+    else
+    snprintf(out, size, "Unknown process termination");
+
+}
+
+static void finish_run(WorkerRuntime *w, Run *run)
+{
+    char detail[512];
+    bool success;
+    diagnosis(run, detail, sizeof(detail), &success);
+    Buffer b = {0};
+    put_u32(&b, (uint32_t)run->id);
+    put_u32(&b, (uint32_t)run->generation);
+    put_u32(&b, success ? 1 : 0);
+    put_u32(&b, (uint32_t)run->stopping);
+    put_text(&b, detail);
+    put_u64(&b, run->peak_ram);
+    put_u64(&b, run->faults);
+    put_u64(&b, run->cpu_ms);
+    connection_send(&w->connection, M_RESULT, &b);
+    buffer_free(&b);
+    log_line(w->tag, "Job %d RUNNING -> %s. Diagnosis: %s", run->id,
+             success                                                          ? "COMPLETED"
+             : run->stopping == STOP_CANCEL                                   ? "CANCELLED"
+             : run->stopping == STOP_PREEMPT || run->stopping == STOP_MIGRATE ? "QUEUED"
+                                                                              : "FAILED",
+             detail);
+    if (run->output_fd >= 0)
+    {
+        close(run->output_fd);
+        run->output_fd = -1;
+    }
+    run->finished = true;
+    if (*run->directory)
+    {
+        if (!remove_tree(run->directory))
+        log_line(w->tag, "Job %d: could not fully remove %s", run->id, run->directory);
+        run->directory[0] = 0;
+    }
+}
+
+void runs_tick(WorkerRuntime *w)
+{
+    for(Run* run = w->runs;run; run=run->next)
+    {
+        if (!run->assigned||run->finished)
+        continue;
+
+        if(run->pid >0 && !run->reaped)
+        {
+            pid_t done = wait4(run->pid, &run->exit_status, WNOHANG, &run->usage);
+            if(done==run->pid)
+            {
+                run->reaped = true;
+                kill(-run->pid,SIGKILL);
+            }
+            else if (done<0 && errno==ECHILD)
+            {
+                run->reaped = true;
+                snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
+            }
+
+        }
+
+        bool output_sent = send_output(w,run);
+
+        if (run->reaped && output_sent)
+        finish_run(w, run);
+    }
+}
+
+void runs_destroy(WorkerRuntime *w)
+{
+    for (Run *run = w->runs; run; run = run->next)
+    if (run->pid > 0 && !run->reaped) kill(-run->pid, SIGKILL);
+    while (w->runs)
+    {
+        Run *run = w->runs;
+        w->runs = run->next;
+        if (run->pid > 0 && !run->reaped)
+        while (waitpid(run->pid, NULL, 0)<0 && errno == EINTR);
+        if (run->output_fd >= 0)
+        close(run->output_fd);
+        if (*run->directory)
+        remove_tree(run->directory);
+        
+        free(run);
+    }
 }

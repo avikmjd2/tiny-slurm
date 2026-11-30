@@ -56,5 +56,8 @@ typedef struct
 Run *run_find(WorkerRuntime *w, int id, int generation, bool create);
 int active_runs(WorkerRuntime *w);
 
+void run_start(WorkerRuntime *w, Run *run);
+void runs_tick(WorkerRuntime *w);
+void runs_destroy(WorkerRuntime *w);
 
 #endif
