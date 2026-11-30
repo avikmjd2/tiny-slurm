@@ -190,6 +190,34 @@ static void client_message(void *context, uint32_t type, Buffer *message) {
     fflush(stdout);
 }
 
+// process a command line typed by the user or piped on stdin
+static void command(Client *c, const char *line) {
+    // empty command just reprompts
+    if (!*line) {
+        prompt(c);
+        return;
+    }
+
+    // handle local exit commands
+    if (!strcmp(line, "quit") || !strcmp(line, "exit")) {
+        c->quit = true;
+        return;
+    }
+
+    // copy command line to tokenize in place
+    char copy[16384];
+    snprintf(copy, sizeof(copy), "%s", line);
+    char *words[128];
+    int count = split_command(copy, words, 128);
+
+    // check if this is logs with the follow flag so we can suppress prompt
+    if (count == 3 && !strcmp(words[0], "logs") && !strcmp(words[2], "-f"))
+        c->following = true;
+
+    // send the command line to the scheduler
+    connection_text(&c->connection, M_COMMAND, line);
+}
+
 int main(int argc, char **argv) {
 
     // no socket yet, default discovery port, other fields zeroed
