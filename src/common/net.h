@@ -29,5 +29,8 @@ void connection_flush(Connection *c);
 int set_nonblocking(int fd);
 int tcp_listen(int port);
 int tcp_accept(int listener);
+int discovery_listen(int port);
+void discovery_reply(int fd, int tcp_port);
+int find_scheduler(const char *tag, int discovery_port, const char *fallback_ip, int fallback_port);
 
 #endif
