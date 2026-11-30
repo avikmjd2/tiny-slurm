@@ -252,6 +252,146 @@ int main(int argc, char **argv) {
         initial_user[0] = 0;
     }
 
-    // connection and command handling come later
-    return 0;
+    // buffer for assembling command lines from stdin
+    char input[16384];
+    size_t used = 0;
+    bool overflow = false, eof = false, first = true;
+    int result = 0;
+
+    // loop to reconnect whenever connection drops
+    while (!terminated && !c.quit) {
+        // look for scheduler via discovery or fallback ip
+        int fd = find_scheduler("CLIENT", c.discovery_port, c.fallback_ip, c.fallback_port);
+        if (fd < 0) {
+            // first attempt failure exits with error
+            if (first) {
+                result = 1;
+                break;
+            }
+            // wait a second before retrying discovery
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        first = false;
+
+        // initialize connection on the socket
+        connection_init(&c.connection, fd);
+        c.logged_in = false;
+
+        // ask for username if not provided yet
+        while (!*c.user && !terminated) {
+            if (username_valid(initial_user)) {
+                memcpy(c.user, initial_user, strlen(initial_user) + 1);
+                break;
+            }
+            fputs("Username: ", stdout);
+            fflush(stdout);
+            if (!read_username(initial_user, sizeof(initial_user))) {
+                connection_close(&c.connection);
+                return 1;
+            }
+            if (!username_valid(initial_user))
+                puts("Invalid username: use 1-31 letters, digits, _, - or .");
+        }
+
+        // send username as first message
+        connection_text(&c.connection, M_LOGIN, c.user);
+        c.last_received = monotime();
+        double handshake_at = monotime();
+        // event loop while connected
+        while (!c.connection.failed && !terminated && !c.quit) {
+            // handle ctrl+c signal
+            if (interrupted) {
+                interrupted = 0;
+                used = 0;
+                overflow = false;
+                // cancel follow if following logs, else show new prompt
+                if (c.following) {
+                    connection_send(&c.connection, M_UNFOLLOW, NULL);
+                    c.following = false;
+                } else {
+                    putchar('\n');
+                    prompt(&c);
+                }
+            }
+
+            // monitor scheduler socket and stdin
+            struct pollfd fds[2] = {
+                {.fd = c.connection.fd, .events = POLLIN},
+                {.fd = c.logged_in && !eof ? STDIN_FILENO : -1, .events = POLLIN}};
+
+            // check for write readiness if there is unsent data in output buffer
+            if (c.connection.output.len > c.connection.sent)
+                fds[0].events |= POLLOUT;
+
+            int ready = poll(fds, 2, 100);
+            if (ready < 0 && errno != EINTR) {
+                c.connection.failed = true;
+                break;
+            }
+
+            // incoming message from scheduler
+            if (fds[0].revents & POLLIN)
+                connection_read(&c.connection, client_message, &c);
+
+            // socket error or hangup
+            if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+                c.connection.failed = true;
+
+            // user input ready on stdin
+            if (fds[1].revents & (POLLIN | POLLHUP)) {
+                char data[4096];
+                ssize_t n = read(STDIN_FILENO, data, sizeof(data));
+                if (!n) {
+                    eof = true;
+                    c.last_received = monotime();
+                    if (used && !overflow) {
+                        input[used] = 0;
+                        command(&c, input);
+                        used = 0;
+                    }
+                } else if (n < 0 && errno != EINTR)
+                    eof = true;
+                else
+                    // process input bytes and split on newline
+                    for (ssize_t i = 0; i < n; i++) {
+                        if (data[i] == '\n') {
+                            if (used && input[used - 1] == '\r')
+                                used--;
+                            input[used] = 0;
+                            if (overflow)
+                                puts("ERROR: Command exceeds 16383 bytes.");
+                            else
+                                command(&c, input);
+                            used = 0;
+                            overflow = false;
+                        } else if (used + 1 < sizeof(input))
+                            input[used++] = data[i];
+                        else
+                            overflow = true;
+                    }
+            }
+
+            // flush any outgoing buffered bytes
+            connection_flush(&c.connection);
+
+            // timeout if handshake does not complete within 10 seconds
+            if (!c.logged_in && monotime() - handshake_at > 10)
+                c.connection.failed = true;
+
+            // exit on eof after remaining replies have arrived
+            if (eof && !c.following && !c.connection.output.len && monotime() - c.last_received > 1)
+                c.quit = true;
+        }
+
+        // close connection before reconnecting
+        connection_close(&c.connection);
+        if (!terminated && !c.quit) {
+            puts("[Client] Scheduler disconnected; rediscovering and logging in again.");
+            c.following = false;
+        }
+    }
+
+    connection_close(&c.connection);
+    return result;
 }
