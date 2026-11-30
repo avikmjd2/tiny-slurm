@@ -152,5 +152,9 @@ void job_transition(Scheduler *s, Job *j, JobState state, const char *reason);
 void send_assignment(Scheduler *s, Job *j, bool force_binary);
 void reply(Peer *p, const char *format, ...) __attribute__((format(printf, 2, 3)));
 void handle_command(Peer *p, const char *command);
+// create and append a new job to scheduler
+Job *create_job(Scheduler *s, const JobSpec *spec, const char *user);
+// load executable artifact from disk
+Artifact *load_artifact(Scheduler *s, const char *path);
 
 #endif

@@ -192,7 +192,6 @@ void reply(Peer *p, const char *format, ...) {
     connection_text(&p->connection, M_RESPONSE, text);
 }
 
-
 // what to do with jobs in waiting (waiting job becomes queued when all its dependencies are complete or cancelled when any dependencies fail)
 // Takes scheduler as ip to inspect and update the job list
 void resolve_dependencies(Scheduler *s){
@@ -229,3 +228,12 @@ void resolve_dependencies(Scheduler *s){
         }
     }while(changed); // Scan again after any state change
 }
+
+// load executable artifact and cache its hash
+Artifact *load_artifact(Scheduler *s, const char *path) {
+    // for now justy a placeholder function
+    (void)s;
+    (void)path;
+    return NULL;
+}
+
