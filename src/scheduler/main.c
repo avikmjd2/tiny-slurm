@@ -286,6 +286,27 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
             worker_transition(s, p->worker, DRAINING, "requested locally");
         }
         break;
+    case M_CHECKPOINT: { // When a worker sends a snapshot of a running jobs progress, the scheduler now saves it in that jobs record
+        Job *j = message_job(p, message); // identify the job
+        size_t size;
+        const unsigned char *data = get_blob(message, &size); // Read and validate the snapshot 
+        if(size > MAX_CHECKPOINT){ // (larger the MAX_CHECKPOINT)
+            message->bad = true;
+            break;
+        }
+        // if j is a valid job and message was fully read without erros
+        if(buffer_done(message) && j){ 
+            // reset the stored length to 0
+            j->checkpoint.len = 0;
+            // Copy the new snapshot into jobs buffer (scheduler keeps only the latest snapshot)
+            buffer_append(&j->checkpoint, data, size);
+            // Record when it arrived (checkpt number and time)
+            j->checkpoint_number++;
+            j->checkpoint_at = monotime();
+            log_line("SCHEDULER", "Job %d checkpoint #%u received (%zu bytes)", j->id, j->checkpoint_number, size);
+        }
+        break;
+    }
     default:
         message->bad = true;
     }
