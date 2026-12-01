@@ -57,7 +57,26 @@ Run *run_find(WorkerRuntime *w, int id, int generation, bool create);
 int active_runs(WorkerRuntime *w);
 
 void run_start(WorkerRuntime *w, Run *run);
+// stop the job's process group for the given reason
+void run_stop(WorkerRuntime *w, Run *run, enum StopReason reason);
 void runs_tick(WorkerRuntime *w);
 void runs_destroy(WorkerRuntime *w);
+
+// handle messages from the scheduler, like registration and job assignments
+void worker_message(void *context, uint32_t type, Buffer *message);
+// save the executable bytes in the cache and return its entry
+CacheEntry *cache_store(WorkerRuntime *w, const char *name, const char *hash,
+                        const void *data, size_t size);
+// find a cached executable using its hash
+CacheEntry *cache_find(WorkerRuntime *w, const char *hash);
+
+// set up the worker's cache before it starts taking jobs
+bool cache_init(WorkerRuntime *w);
+// add the hashes of cached executables to a message for the scheduler
+void cache_inventory(WorkerRuntime *w, Buffer *b);
+// free the memory used to track cached executables
+void cache_free(WorkerRuntime *w);
+// send the scheduler an update saying the worker is alive and how its jobs are doing
+void send_heartbeat(WorkerRuntime *w);
 
 #endif

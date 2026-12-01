@@ -407,6 +407,27 @@ void handle_command(Peer *p, const char *command) {
     // job logs command with optional -f follow flag
     else if (!strcmp(words[0], "logs") && (count == 2 || (count == 3 && !strcmp(words[2], "-f"))))
         logs(p, j, count == 3);
+    // cancel a job, whether it is still waiting or already running
+    else if (!strcmp(words[0], "cancel") && count == 2) {
+        // dont cancel a job that has already ended or has a cancel request pending
+        if (job_terminal(j) || j->stopping == STOP_CANCEL) {
+            reply(p, "ERROR: Job %d is already finished or being cancelled.", id);
+            return;
+        }
+        // remember who asked so the owner can see why the job was cancelled
+        char reason[128];
+        snprintf(reason, sizeof(reason), "Cancellation requested by %s", p->user);
+        snprintf(j->diagnosis, sizeof(j->diagnosis), "%s", reason);
+        if (j->state == RUNNING)
+            // ask the worker to stop it, the job ends once the worker reports back
+            stop_job(j, STOP_CANCEL);
+        else {
+            // nothing is running yet, so cancel it now and check jobs waiting on it
+            job_transition(p->scheduler, j, CANCELLED, reason);
+            resolve_dependencies(p->scheduler);
+        }
+        reply(p, "Cancellation requested for Job %d by %s.", id, p->user);
+    }
     // unrecognized command or invalid argument count
     else
         reply(p, "ERROR: Unknown command or invalid arguments.");

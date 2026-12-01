@@ -62,6 +62,111 @@ static bool parse_options(WorkerRuntime *w, int argc, char **argv)
     return (seen & 3) == 3 && w->discovery_port <= 65535;
 }
 
+void worker_message(void *context, uint32_t type, Buffer *message) {
+    // context is this worker's data, use it to update the worker and its jobs
+    WorkerRuntime *w = context;
+    // if we havent registered yet, first we need the scheduler to accept us
+    if (!w->registered) {
+        // anything other than a welcome at this point is an invalid message
+        if (type != M_WELCOME) {
+            message->bad = true;
+            return;
+        }
+        // scheduler gives us our worker id in the welcome message
+        w->id = (int)get_u32(message);
+        // check that the whole message was read properly and the id is valid
+        if (!buffer_done(message) || w->id <= 0) {
+            message->bad = true;
+            return;
+        }
+        // now we are registered, put our id in the tag used for worker logs
+        w->registered = true;
+        snprintf(w->tag, sizeof(w->tag), "WORKER %d", w->id);
+        // print our id and capacity so we know registration went through
+        log_line(w->tag,
+                 "Registered successfully. ID: %d. Capacity: %d Cores, %dMB RAM, %d GPU.",
+                 w->id,
+                 w->cores,
+                 w->ram,
+                 w->gpu);
+        log_line(w->tag, "Heartbeat active. Waiting for jobs...");
+        return;
+    }
+    // scheduler is assigning a job to this worker
+    if (type == M_ASSIGN) {
+        // generation identifies this particular execution of the job, it changes on every dispatch
+        int id = (int)get_u32(message), generation = (int)get_u32(message);
+        // read how many resources the job needs and how long it is allowed to run
+        int cores = (int)get_u32(message), ram = (int)get_u32(message),
+            seconds = (int)get_u32(message), gpu = (int)get_u32(message);
+        char command[1024], hash[65];
+        // command is what to run, hash identifies the executable by its contents
+        get_text(message, command, sizeof(command));
+        get_text(message, hash, sizeof(hash));
+        // transfer means the scheduler included the executable bytes in this message
+        bool transfer = get_u32(message) != 0;
+        size_t size;
+        const unsigned char *bytes = get_blob(message, &size);
+        // reject broken messages or invalid job details before changing anything
+        // hash is either empty for a command run by path or 64 characters for a cached executable
+        if (!buffer_done(message) || id <= 0 || generation <= 0 || cores <= 0 || ram <= 0 ||
+            seconds <= 0 || gpu < 0 || !*command || (*hash && strlen(hash) != 64)) {
+            message->bad = true;
+            return;
+        }
+        // find the record for this execution, or create one if this is its first assignment
+        Run *run = run_find(w, id, generation, true);
+        // dont start the same execution twice if the scheduler sends the assignment again
+        if (run->finished || run->pid || run->reaped)
+            return;
+        // save the job details so the runner knows what to execute and its limits
+        run->assigned = true;
+        run->cores = cores;
+        run->ram_limit = ram;
+        run->seconds = seconds;
+        run->gpu = gpu;
+        snprintf(run->command, sizeof(run->command), "%s", command);
+        snprintf(run->hash, sizeof(run->hash), "%s", hash);
+        // a nonempty hash means this job uses an executable from the cache
+        if (*hash) {
+            // if bytes came with the message, store them; otherwise look for a cached copy
+            CacheEntry *program =
+                transfer ? cache_store(w, command, hash, bytes, size) : cache_find(w, hash);
+            // if storing failed, dont run it; save the error for the final job report
+            if (transfer && !program) {
+                snprintf(run->error,
+                         sizeof(run->error),
+                         "Could not store executable (hash mismatch or cache I/O error)");
+                // no child was started, but mark this run ready for failure reporting
+                run->reaped = true;
+                // 126 is the failure code, shifted to match how wait reports a child's exit
+                run->exit_status = 126 << 8;
+                return;
+            }
+            // remember which cached executable belongs to this run
+            run->program = program;
+        }
+        // hand the prepared job to the runner, which sets up its directory and starts the process
+        run_start(w, run);
+        return;
+    }
+    // scheduler is asking us to cancel a particular execution of a job
+    if (type == M_CANCEL) {
+        int id = (int)get_u32(message), generation = (int)get_u32(message);
+        // ignore broken requests instead of stopping anything with incomplete details
+        if (!buffer_done(message))
+            return;
+        // only look for an existing execution, dont create one for a cancel request
+        Run *run = run_find(w, id, generation, false);
+        // if this is an old execution we no longer have, there is nothing to stop
+        if (run)
+            run_stop(w, run, STOP_CANCEL);
+        return;
+    }
+    // this receiver doesnt handle any other message type yet, so reject it
+    message->bad = true;
+}
+
 int main(int argc, char **argv)
 {
     WorkerRuntime w = {.connection.fd = -1, .discovery_port = DEFAULT_DISCOVERY_PORT};

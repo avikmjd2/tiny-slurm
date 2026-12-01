@@ -268,6 +268,7 @@ Artifact *load_artifact(Scheduler *s, const char *path) {
     // if file cannot be read, does not exist, or exceeds size, return NULL to run by path
     if (!read_file(path, &bytes, MAX_FRAME - 8192u)) {
         buffer_free(&bytes);
+        // no "caching" for files above MAX_FRAME-8kb limit
         return NULL;
     }
 
@@ -301,7 +302,39 @@ bool worker_has(Worker *w, const char *hash) {
     // silence unused parameter warnings for now
     (void)w;
     (void)hash;
-    // return false so scheduler transfers binary until cache tracking lands in B18
+    // return false so scheduler transfers binary until cache tracking lands
     return false;
 }
 
+
+void end_followers(Scheduler *s, Job *j) {
+    // now that the job has ended, prepare a message saying how it finished
+    char footer[128];
+    snprintf(footer, sizeof(footer), "-- Job %d finished (%s) --", j->id, job_state_name(j->state));
+    for (Peer *p = s->peers; p; p = p->next) {
+        // skip anyone who is not following this job
+        if (p->following != j->id)
+            continue;
+        // send each follower the end message and unsubscribe them from this job
+        connection_text(&p->connection, M_FOLLOW_END, footer);
+        p->following = 0;
+    }
+}
+
+// remember the stop request and send it to the worker running this job
+void stop_job(Job *j, enum StopReason reason) {
+    // save this even if the worker disconnected, so recovery knows we asked it to stop
+    j->stopping = reason;
+    if (!j->worker || !j->worker->peer)
+        return;
+    Buffer b = {0};
+    // include the generation so an old request cannot stop a newer execution
+    put_u32(&b, j->id);
+    put_u32(&b, j->generation);
+    // use the message type that matches why we are stopping the job
+    uint32_t type = reason == STOP_CANCEL    ? M_CANCEL
+                    : reason == STOP_MIGRATE ? M_MIGRATE
+                                             : M_PREEMPT;
+    connection_send(&j->worker->peer->connection, type, &b);
+    buffer_free(&b);
+}

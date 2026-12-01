@@ -162,4 +162,12 @@ void owner_event(Scheduler *s, Job *j, const char *format, ...)
 // check whether a worker has an artifact with the given hash in its cache
 bool worker_has(Worker *w, const char *hash);
 
+void end_followers(Scheduler *s, Job *j);
+
+// record why the job should stop and send the request to its worker
+void stop_job(Job *j, enum StopReason reason);
+
+void scheduler_message(void *context, uint32_t type, Buffer *message);
+void scheduler_cleanup(Scheduler *s);
+
 #endif
