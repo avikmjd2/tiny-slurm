@@ -439,12 +439,50 @@ void handle_command(Peer *p, const char *command) {
         return;
     }
 
-    // commands requiring an integer job id
+    // show(print) all saved cron templates (how often they run, run count, owner, command, active or cancelled)
+    if (!strcmp(words[0], "crons") && count == 1) {
+        // send table header first, then one reply line per saved cron template
+        reply(p, "--- Cron templates: ID Interval Runs User Command State ---");
+        for (Cron *c = p->scheduler->crons; c; c = c->next)
+            reply(p,
+                  "%d %ds %d %s %s %s",
+                  c->id,
+                  c->interval,
+                  c->runs,
+                  c->user,
+                  c->spec.command,
+                  c->cancelled ? "CANCELLED" : "ACTIVE");
+        return;
+    }
+
+    // parse the positive number after the command (used as a cron ID or a job ID)
     int id;
     if (count < 2 || !positive_int(words[1], &id)) {
         reply(p,
               "ERROR: Expected nodes, submit, status ID, logs ID [-f], cancel ID, migrate ID, "
               "crons, or cancel-cron ID.");
+        return;
+    }
+
+    // stop a cron template from spawning future jobs (must check before find_job since cron IDs are separate from job IDs)
+    if (!strcmp(words[0], "cancel-cron") && count == 2) {
+        // search all saved cron templates for the matching template ID
+        for (Cron *c = p->scheduler->crons; c; c = c->next) {
+            if (c->id != id)
+                continue;
+            // tell the user if this cron template was already cancelled earlier
+            if (c->cancelled)
+                reply(p, "ERROR: Cron %d is already cancelled.", id);
+            else {
+                // mark cancelled so scheduler_timers stops spawning new copies, while already-running jobs finish normally
+                c->cancelled = true;
+                //  cancelled cron simply stays in the list as a permanent CANCELLED history entry
+                reply(p, "Cron %d cancelled. Existing jobs continue.", id);
+            }
+            return;
+        }
+        // no cron template had that ID
+        reply(p, "ERROR: Unknown cron template %d.", id);
         return;
     }
 

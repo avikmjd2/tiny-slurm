@@ -169,6 +169,26 @@ void scheduler_timers(Scheduler *s){
 
         }
     }
+    // check every cron template and spawn a real job whenever its scheduled time arrives
+    for (Cron *c = s->crons; c; c = c->next) {
+        // skip if cancelled, not time yet, or queue is full (leave c->due unchanged so it runs asap once space opens instead of being skipped)
+        if (c->cancelled || now < c->due || queued_count(s) >= QUEUE_CAPACITY)
+            continue;
+        // create a normal queued job using the saved template spec and owner
+        Job *j = create_job(s, &c->spec, c->user);
+        c->runs++;
+        // move next due time forward by a fixed interval so runs stay on schedule
+        c->due += c->interval;
+        
+        // notify the owner and log which job number was spawned
+        owner_event(s, j, "Cron %d injected Job %d (run #%d).", c->id, j->id, c->runs);
+        log_line("SCHEDULER",
+                 "Cron %d injected Job %d (run #%d, user %s)",
+                 c->id,
+                 j->id,
+                 c->runs,
+                 c->user);
+    }
 }
 
 
