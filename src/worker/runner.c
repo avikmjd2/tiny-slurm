@@ -178,6 +178,7 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
     #endif
     apply_limit(RLIMIT_NPROC,64,64);
     apply_limit(RLIMIT_CORE,0,0);
+    apply_limit(RLIMIT_FSIZE, OUTPUT_LIMIT_BYTES,OUTPUT_LIMIT_BYTES);
 
     char *arguments[] = {(char*)program,NULL};
     execvp(program,arguments);

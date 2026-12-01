@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#define OUTPUT_LIMIT_BYTES ((rlim_t)64 * 1024 * 1024)
+
 typedef struct CacheEntry 
 {
     char hash[65], path[PATH_MAX];
