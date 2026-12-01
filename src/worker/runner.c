@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <grp.h>
 #include <sys/wait.h>
+#include "common/sha256_stream.h"
 
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -174,7 +175,7 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
 
     apply_limit(RLIMIT_CPU,(rlim_t)run->seconds,(rlim_t)run->seconds+1);
     #ifdef __linux__
-    apply_limit(RLIMIT_AS,(rlim_t)run->ram_limit*1048576, (rlim_t)run->ram_limit * 1048576);
+    apply_limit(RLIMIT_AS, (rlim_t)run->ram_limit * 1048576 + ADDRESS_SPACE_SLACK, (rlim_t)run->ram_limit * 1048576 + ADDRESS_SPACE_SLACK);
     #endif
     apply_limit(RLIMIT_NPROC,64,64);
     apply_limit(RLIMIT_CORE,0,0);
@@ -184,6 +185,23 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
     execvp(program,arguments);
     child_report(program);
     _exit(127);
+}
+
+static void request_transfer(WorkerRuntime* w, Run* run, const char* why)
+{
+    Buffer b = {0};
+    put_u32(&b, (uint32_t)run->id);
+    put_u32(&b, (uint32_t)run->generation);
+    put_text(&b, run->hash);
+    connection_send(&w->connection, M_CACHE_MISS, &b);
+    buffer_free(&b);
+    log_line(w->tag, "Job %d: cached executable %s; requesting full transfer", run->id, why);
+    if (run->program)
+    cache_forget(w, run->program);
+    run->program = NULL;
+    if (*run->directory)
+    remove_tree(run->directory);
+    run->directory[0] = 0;
 }
 
 void run_start(WorkerRuntime* w, Run* run)
@@ -221,6 +239,46 @@ void run_start(WorkerRuntime* w, Run* run)
         fail_setup(run, "prepare directory");
         return;
     }
+    
+    char program[PATH_MAX];
+    if (!job_path(run, "program", program))
+    {
+        fail_setup(run, "job paths");
+        return;
+    }
+
+    if(*run->hash)
+    {
+        if(!run->program)
+        {
+            request_transfer(w,run,"not found");
+            return;
+        }
+        if(!copy_file(run->program->path,prctl,0555))
+        {
+            if(access(run->program->path,R_OK))
+            {
+                request_transfer(w, run, "file missing");
+                return;
+            }
+            fail_setup(run,"copy executable");
+            return;
+        }
+        if(!run->program->verified)
+        {
+            char actual[65];
+            if (!sha256_file(program, actual) || strcmp(actual, run->hash))
+            {
+                request_transfer(w, run, "failed its hash check");
+                return;
+            }
+            run->program->verified = true;
+        }
+
+    }
+
+    const char *executable = *run->hash ? program : run->command;
+
 
     run->output_fd = open(output,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
     if(run->output_fd<0)
@@ -250,7 +308,7 @@ void run_start(WorkerRuntime* w, Run* run)
     {
         close(status[0]); //close read end
         setup_fd = status[1];
-        child_exec(w,run, run->command);
+        child_exec(w,run, executable);
     }
 
     close(status[1]); //close write end
@@ -277,6 +335,11 @@ void run_start(WorkerRuntime* w, Run* run)
 
     run->pid=child;
     run->started = monotime();
+    if(run->program)
+    {
+        run->program->references++;
+        cache_touch(run->program);
+    }
     Buffer b = {0};
     put_u32(&b, (uint32_t)run->id);
     put_u32(&b, (uint32_t)run->generation);
@@ -368,6 +431,9 @@ static void finish_run(WorkerRuntime *w, Run *run)
         close(run->output_fd);
         run->output_fd = -1;
     }
+    if (run->program && run->pid > 0)
+    run->program->references--;
+    run->program = NULL;
     run->finished = true;
     if (*run->directory)
     {
@@ -424,6 +490,16 @@ void runs_tick(WorkerRuntime *w)
             }
             else if (run->stopping == STOP_NONE && now - run->started >= run->seconds)
             run_stop(w, run, STOP_TIMEOUT);
+            else if (run->stopping == STOP_NONE)
+            {
+                if (now - run->memory_checked >= 0.5)
+                {
+                    read_telemetry(run);
+                    run->memory_checked = now;
+                }
+                if (run->ram > (uint64_t)run->ram_limit * 1048576)
+                    run_stop(w, run, STOP_MEMORY);
+            }
 
         }
 
@@ -444,6 +520,10 @@ void runs_destroy(WorkerRuntime *w)
         w->runs = run->next;
         if (run->pid > 0 && !run->reaped)
         while (waitpid(run->pid, NULL, 0)<0 && errno == EINTR);
+        
+        if (run->program && run->pid > 0)
+        run->program->references--;
+
         if (run->output_fd >= 0)
         close(run->output_fd);
         if (*run->directory)

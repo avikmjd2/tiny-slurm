@@ -13,6 +13,7 @@
 #include <sys/types.h>
 
 #define OUTPUT_LIMIT_BYTES ((rlim_t)64 * 1024 * 1024)
+#define ADDRESS_SPACE_SLACK ((rlim_t)64 * 1024 * 1024)
 
 typedef struct CacheEntry 
 {
@@ -40,6 +41,7 @@ typedef struct Run
     struct stat checkpoint_stat;
     uint64_t ram, peak_ram, faults, cpu_ms;
     struct rusage usage;
+    double memory_checked;
     struct Run *next;
 } Run;
 
@@ -54,6 +56,7 @@ typedef struct
     gid_t job_gid;
     CacheEntry *cache, *newest;
     Run *runs;
+    double memory_checked;
 } WorkerRuntime;
 
 Run *run_find(WorkerRuntime *w, int id, int generation, bool create);
