@@ -83,6 +83,20 @@ static void fail_setup(Run *run, const char *operation)
     run->exit_status = 126 << 8;
 }
 
+static void apply_limit(int resource, rlim_t soft, rlim_t hard)
+{
+    struct rlimit inherited;
+    if(getrlimit(resource,&inherited))
+    child_error("getrlimit");
+    if(inherited.rlim_max!=RLIM_INFINITY && hard > inherited.rlim_max)
+    hard = inherited.rlim_max;
+    if(soft>hard) soft=hard;
+    struct rlimit limit = {.rlim_cur = soft, .rlim_max = hard};
+    if(setrlimit(resource,&limit))
+    child_error("setrlimit");
+
+}
+
 static void child_exec(WorkerRuntime* w, Run* run, const char* program)
 {
     signal(SIGINT, SIG_DFL);
@@ -139,6 +153,13 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
 
 
     }
+
+    apply_limit(RLIMIT_CPU,(rlim_t)run->seconds,(rlim_t)run->seconds+1);
+    #ifdef __linux__
+    apply_limit(RLIMIT_AS,(rlim_t)run->ram_limit*1048576, (rlim_t)run->ram_limit * 1048576);
+    #endif
+    apply_limit(RLIMIT_NPROC,64,64);
+    apply_limit(RLIMIT_CORE,0,0);
 
     char *arguments[] = {(char*)program,NULL};
     execvp(program,arguments);
@@ -337,8 +358,21 @@ static void finish_run(WorkerRuntime *w, Run *run)
     }
 }
 
+void run_stop(WorkerRuntime *w, Run *run, enum StopReason reason)
+{
+    if (run->finished)
+    return;
+    if (run->stopping != STOP_NONE)
+    return;
+    run->stopping = reason;
+    log_line(w->tag, "Job %d stopping: wall-clock timeout", run->id);
+    if (run->pid > 0 && !run->reaped)
+        kill(-run->pid, SIGKILL);
+}
+
 void runs_tick(WorkerRuntime *w)
 {
+    double now = monotime();
     for(Run* run = w->runs;run; run=run->next)
     {
         if (!run->assigned||run->finished)
@@ -357,6 +391,8 @@ void runs_tick(WorkerRuntime *w)
                 run->reaped = true;
                 snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
             }
+            else if (run->stopping == STOP_NONE && now - run->started >= run->seconds)
+            run_stop(w, run, STOP_TIMEOUT);
 
         }
 
