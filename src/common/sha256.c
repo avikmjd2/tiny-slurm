@@ -2,6 +2,12 @@
 #include "common/sha256.h"
 #include <stdint.h>
 #include <string.h>
+#include "common/sha256_stream.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+
 
 static uint32_t rotate(uint32_t x, unsigned n)
 {
@@ -55,35 +61,101 @@ static void block(uint32_t h[8], const unsigned char p[64])
     h[7] += v;
 }
 
-void sha256_hex(const void *data, size_t n, char out[65])
+void sha256_init(Sha256 *s)
 {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    static const uint32_t initial[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(s->state, initial, sizeof(initial));
+    s->used = 0;
+    s->total = 0;
+}
+
+void sha256_update(Sha256 *s, const void *data, size_t n)
+{
     const unsigned char *p = data;
-    size_t remaining = n;
-    while (remaining >= 64)
+    s->total += n;
+    if (s->used)
     {
-        block(h, p);
-        p += 64;
-        remaining -= 64;
+        size_t take = 64-s->used;
+        if (take > n)
+        take = n;
+        memcpy(s->pending + s->used, p, take);
+        s->used += take;
+        p += take;
+        n -= take;
+        if (s->used == 64)
+        {
+            block(s->state, s->pending);
+            s->used = 0;
+        }
     }
+    while (n >= 64)
+    {
+        block(s->state, p);
+        p += 64;
+        n -= 64;
+    }
+    if (n)
+    {
+        memcpy(s->pending, p, n);
+        s->used = n;
+    }
+}
+
+
+void sha256_final(Sha256 *s, char out[65])
+{
     unsigned char tail[128] = {0};
-    if (remaining)
-        memcpy(tail, p, remaining);
-    tail[remaining] = 0x80;
-    size_t length = remaining < 56 ? 64 : 128;
-    uint64_t bits = (uint64_t)n*8;
+    memcpy(tail, s->pending, s->used);
+    tail[s->used] = 0x80;
+    size_t length = s->used < 56 ? 64 : 128;
+    uint64_t bits = s->total * 8;
     for (int i = 0; i < 8; i++)
-        tail[length - 1 - i] = (unsigned char)(bits >> (8*i));
-    block(h, tail);
+        tail[length-1-i] = (unsigned char)(bits >> (8 * i));
+    block(s->state, tail);
     if (length == 128)
-        block(h, tail + 64);
+        block(s->state, tail+64);
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++)
     {
-        unsigned byte = (h[i / 4] >> (24 - 8*(i % 4))) & 255;
-        out[2*i] = hex[byte >> 4];
-        out[2*i + 1] = hex[byte & 15];
+        unsigned byte = (s->state[i/4] >> (24 - 8 * (i%4))) & 255;
+        out[2*i] = hex[byte>>4];
+        out[2*i+1] = hex[byte&15];
     }
     out[64] = 0;
 }
+
+void sha256_hex(const void *data, size_t n, char out[65])
+{
+    Sha256 s;
+    sha256_init(&s);
+    sha256_update(&s, data, n);
+    sha256_final(&s, out);
+}
+
+bool sha256_file(const char *path, char out[65])
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    return false;
+    Sha256 s;
+    sha256_init(&s);
+    unsigned char chunk[65536];
+    for (;;)
+    {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR)
+        continue;
+        if (n < 0)
+        {
+            close(fd);
+            return false;
+        }
+        if (n == 0)
+            break;
+        sha256_update(&s, chunk, (size_t)n);
+    }
+    close(fd);
+    sha256_final(&s, out);
+    return true;
+}
+
