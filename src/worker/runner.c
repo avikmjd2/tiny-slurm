@@ -106,6 +106,17 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
     if(setpgid(0,0)) //caller becomes leader of its own grp
     child_error("setpgid");
 
+    //kill child all if the worker dies, no macos equivalent
+    #ifdef __linux__
+    pid_t parent = getppid();
+    
+    if(prctl(PR_SET_PDEATHSIG,SIGKILL))
+    child_error("parent-death signal");
+    
+    if (parent == 1 || getppid() != parent)
+    _exit(126);
+    #endif
+
     char output[PATH_MAX];
     if (!job_path(run, "output.log", output))
     {
@@ -144,17 +155,6 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
 
         if(setgroups(0,NULL)||setgid(w->job_gid)||setuid(w->job_uid))
         child_error("drop privileges");
-
-        //kill child all if the worker dies, no macos equivalent
-        #ifndef __linux__
-        pid_t parent = getppid();
-        
-        if(prctl(PR_SET_PDEATHSIG,SIGKILL))
-        child_error("parent-death signal");
-        
-        if (parent == 1 || getppid() != parent)
-        _exit(126);
-        #endif
         
         
         if (setuid(0) == 0)
@@ -164,7 +164,6 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
         }
         
         #ifdef __linux__
-        pid_t parent = getppid();
         // Linux clears PDEATHSIG when setuid changes credentials 
         //do again after dropping priviledges
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
