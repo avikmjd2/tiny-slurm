@@ -46,7 +46,7 @@ void cache_prune(WorkerRuntime *w)
 bool cache_init(WorkerRuntime* w)
 {
     const char* directory = getenv("OSN_CACHE_DIR");
-    if(!directory || *directory)
+    if(!directory || !*directory)
     directory = "cache";
 
     if(mkdir(directory,0755) && errno!=EEXIST)
@@ -113,6 +113,7 @@ bool cache_init(WorkerRuntime* w)
     
     
     }
+    closedir(dir);
     log_line(w->tag, "Cache: %s (limit %dMB)", w->cache_directory, limit);
     cache_prune(w);
     return true;
@@ -136,7 +137,7 @@ void cache_inventory(WorkerRuntime* w, Buffer* b)
     buffer_append(b,hashes.data,hashes.len);
     buffer_free(&hashes);
 }
-
+//tells the scheduler which executables this worker holds (sent after the cache changes)
 void cache_notify(WorkerRuntime* w)
 {
     if(!w->registered) return;
@@ -154,4 +155,92 @@ void cache_free(WorkerRuntime *w)
         w->cache = e->next;
         free(e);
     }
+}
+
+
+// A program counts as used when a job starts from it. The wall clock is stored in the file's modification time too, so a restarted worker recovers the same least recently-used order.
+void cache_touch(CacheEntry* entry)
+{
+    struct timespec now[2];
+    clock_gettime(CLOCK_REALTIME, &now[0]);
+    now[1] = now[0];
+    entry->used = (double)now[0].tv_sec + (double)now[0].tv_nsec/1e9;
+    utimensat(AT_FDCWD,entry->path,now,0);
+}
+
+//verify the recived bytes and the write them atomically (tmp file+rename)
+CacheEntry* cache_store(WorkerRuntime *w, const char *name, const char *hash, const void *data, size_t size)
+{
+    char actual[65];
+    sha256_hex(data,size,actual);
+    if (!hash_valid(hash) || strcmp(hash, actual))
+    {
+        log_line(w->tag, "ERROR: Executable hash mismatch.");
+        return NULL;
+    }
+    CacheEntry *e = cache_find(w, hash);
+
+    if(!e)
+    {
+        e = xcalloc(1,sizeof(*e));
+        snprintf(e->hash, sizeof(e->hash), "%s", hash);
+        const char *base = strrchr(name, '/');
+        base = base ? base+1 : name;
+        char safe[81];
+
+        size_t i = 0;
+        for (; base[i] && i < sizeof(safe)-1; i++)
+        safe[i] = isalnum((unsigned char)base[i]) || base[i] == '.' || base[i] == '_' ? base[i] : '_';
+        safe[i] = 0;
+
+        if (!i)
+        snprintf(safe, sizeof(safe), "program");
+        if (snprintf(e->path, sizeof(e->path), "%s/%s-%s", w->cache_directory, safe, hash) >= (int)sizeof(e->path))
+        {
+            free(e);
+            return NULL;
+        }
+
+        e->next = w->cache;
+        w->cache = e;
+    }
+
+    char temporary[PATH_MAX];
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", e->path, (long)getpid())>=(int)sizeof(temporary))
+    return NULL;
+    if (!write_file(temporary, data, size, 0555) || rename(temporary, e->path))
+    {
+        unlink(temporary);
+        return NULL;
+    }
+    e->size = size;
+    e->verified = true; //we just hashed exactly these bytes
+    cache_touch(e);
+    w->newest = e; // the program just stored is never evicted 
+    log_line(w->tag, "Cache stored %s (%zu bytes)", hash, size);
+    cache_prune(w);
+    cache_notify(w);
+    return e;
+
+}
+
+
+// Drop an entry and delete its file (for a missing or corrupt cached program).
+//Does nothing if a running job still uses it.
+void cache_forget(WorkerRuntime *w, CacheEntry *entry)
+{
+    if (entry->references > 0)
+    return;
+    for (CacheEntry **link = &w->cache; *link; link = &(*link)->next)
+        if (*link == entry)
+        {
+            *link = entry->next;
+            break;
+        }
+    if (w->newest == entry)
+    w->newest = NULL;
+
+    unlink(entry->path);
+    free(entry);
+    cache_notify(w);
 }
