@@ -487,14 +487,31 @@ static void finish_run(WorkerRuntime *w, Run *run)
 
 void run_stop(WorkerRuntime *w, Run *run, enum StopReason reason)
 {
-    if (run->finished)
+    if (run->finished || run->reaped)
     return;
-    if (run->stopping != STOP_NONE)
+    // A cancel overrides an earlier migrate or preempt request.
+    if (run->stopping != STOP_NONE && reason != STOP_CANCEL)
     return;
+
     run->stopping = reason;
-    log_line(w->tag, "Job %d stopping: wall-clock timeout", run->id);
-    if (run->pid > 0 && !run->reaped)
-        kill(-run->pid, SIGKILL);
+    log_line(w->tag, "Job %d stopping: %s", run->id,
+             reason == STOP_CANCEL ? "cancellation"
+             : reason == STOP_PREEMPT ? "preemption"
+             : reason == STOP_MIGRATE ? "migration"
+             : reason == STOP_MEMORY ? "memory limit"
+             : "wall-clock timeout");
+        
+    if (run->pid > 0)
+    {
+        kill(-run->pid, reason == STOP_MIGRATE ? SIGTERM : SIGKILL);
+        if (reason == STOP_MIGRATE)
+        run->kill_at = monotime()+2;
+    }
+    else
+    {
+        run->reaped = true;
+        run->exit_status = SIGKILL;
+    }
 }
 
 void runs_tick(WorkerRuntime *w)
@@ -527,13 +544,6 @@ void runs_tick(WorkerRuntime *w)
             {
                 run->reaped = true;
                 snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
-            }
-
-
-            else if (done<0 && errno==ECHILD)
-            {
-                run->reaped = true;
-                snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
 
                 //store the data between the heartbeats if process exited
                 //the biggest memory the job ever used from ru_maxrss, reports in kb convert to mb
@@ -547,6 +557,8 @@ void runs_tick(WorkerRuntime *w)
                 run->cpu_ms = (uint64_t)(run->usage.ru_utime.tv_sec + run->usage.ru_stime.tv_sec) * 1000 +
                               (uint64_t)(run->usage.ru_utime.tv_usec + run->usage.ru_stime.tv_usec) / 1000;
             }
+            else if (run->stopping == STOP_MIGRATE && now >= run->kill_at)
+            kill(-run->pid, SIGKILL);
             else if (run->stopping == STOP_NONE && now - run->started >= run->seconds)
             run_stop(w, run, STOP_TIMEOUT);
             else if (run->stopping == STOP_NONE)
