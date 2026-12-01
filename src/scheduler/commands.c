@@ -77,16 +77,22 @@ static void submit(Peer *p, int count, char **words) {
     // get the scheduler pointer from the client peer connection
     Scheduler *s = p->scheduler;
 
-    // zero initialize job spec so optional fields like gpu default to 0
+    // zero initialize job spec so optional fields like gpu and group default to 0
     // this also sets pointer fields (dependencies and artifact) to NULL
     JobSpec spec = {0};
+    int every = 0; // every is the period of the cron
+    char *dependencies = NULL;
 
-    // bitmask to track which resource flags have been seen so far:
-    // bit 1 (1 << 0 = 1):  -cores  (required)
-    // bit 2 (1 << 1 = 2):  -ram    (required)
-    // bit 3 (1 << 2 = 4):  -time   (required)
-    // bit 4 (1 << 3 = 8):  -prio   (required)
-    // bit 5 (1 << 4 = 16): -gpu    (optional)
+    // bitmask to track which flags have been seen so far:
+    // bit 1 (1):   -cores        (required)
+    // bit 2 (2):   -ram          (required)
+    // bit 3 (4):   -time         (required)
+    // bit 4 (8):   -prio         (required)
+    // bit 5 (16):  -gpu          (optional)
+    // bit 6 (32):  -group        (optional)
+    // bit 7 (64):  -every        (optional, cron interval in seconds)
+    // bit 8 (128): -preemptible  (optional, flag without value)
+    // bit 9 (256): -depends-on   (optional, comma-separated job/group list)
     unsigned seen = 0;
 
     // validate the executable path argument:
@@ -112,7 +118,7 @@ static void submit(Peer *p, int count, char **words) {
         // flag for whether 0 is accepted as a valid number (only for -gpu)
         bool zero_allowed = false;
 
-        // check if current argument matches the -cores flag
+        // check which submit flag matches the current token
         if (!strcmp(words[i], "-cores")) {
             bit = 1;
             value = &spec.cores;
@@ -130,6 +136,18 @@ static void submit(Peer *p, int count, char **words) {
             value = &spec.gpu;
             // gpu is optional and allowed to be 0
             zero_allowed = true;
+        } else if (!strcmp(words[i], "-group")) {
+            // groups different jobs so another job instead of depending on 10,11,12 can depend on grp 3 instead (cleaner)
+            bit = 32;
+            value = &spec.group;
+        } else if (!strcmp(words[i], "-every")) {
+            bit = 64;
+            value = &every;
+        } else if (!strcmp(words[i], "-preemptible")) {
+            bit = 128;
+            spec.preemptible = true;
+        } else if (!strcmp(words[i], "-depends-on")) {
+            bit = 256;
         } else {
             // reject any unrecognized flag
             reply(p, "ERROR: Unknown submit flag '%s'.", words[i]);
@@ -145,12 +163,22 @@ static void submit(Peer *p, int count, char **words) {
         // record that this flag has been seen
         seen |= bit;
 
-        // advance to the next token to read the numeric value
+        // -preemptible takes no value, so move directly to the next flag
+        if (bit == 128)
+            continue;
+
+        // advance to the next token to read the flag value
         // if ++i == count, the flag was given at the end of the line with no value
         if (++i == count) {
             // report that the flag is missing its value
             reply(p, "ERROR: Missing flag value.");
             goto done;
+        }
+
+        // -depends-on takes a string list (parsed after the loop) instead of a single integer
+        if (bit == 256) {
+            dependencies = words[i];
+            continue;
         }
 
         // parse string to number:
@@ -176,10 +204,20 @@ static void submit(Peer *p, int count, char **words) {
         goto done;
     }
 
-    // enforce scheduler queue admission limit:
+    // cron templates cannot have job dependencies
+    if (every && dependencies) {
+        reply(p, "ERROR: -every cannot be combined with -depends-on.");
+        goto done;
+    }
+
+    // resolve dependency job IDs and group snapshots at submit time
+    if (dependencies && !parse_dependencies(p, &spec, dependencies))
+        goto done;
+
+    // enforce scheduler queue admission limit for ordinary jobs (cron templates take no queue slot):
     // queued_count(s) counts all jobs currently in QUEUED or WAITING states
     // QUEUE_CAPACITY is 1024; at capacity, we reject immediately without creating a job
-    if (queued_count(s) >= QUEUE_CAPACITY) {
+    if (!every && queued_count(s) >= QUEUE_CAPACITY) {
         // immediately reject submission and tell user to try again later
         reply(p, "QUEUE_FULL: Job queue is full (capacity 1024). Try again later.");
         goto done;
@@ -189,16 +227,32 @@ static void submit(Peer *p, int count, char **words) {
     // this ensures future edits to the binary file on disk do not alter this submitted job
     spec.artifact = load_artifact(s, spec.command);
 
-    // allocate a new Job struct, assign next sequential ID, and set initial state to QUEUED
-    // also logs: "Job <id> SUBMITTED by <user>"
-    Job *j = create_job(s, &spec, p->user);
+    if (every) {
+        // register a recurring cron template without creating a job immediately
+        Cron *c = xcalloc(1, sizeof(*c));
+        c->id = s->next_cron++;
+        c->spec = spec;
+        c->interval = every;
+        c->due = monotime();
+        snprintf(c->user, sizeof(c->user), "%s", p->user);
+        c->next = s->crons;
+        s->crons = c;
+        reply(p, "Cron template registered. Template ID: %d; interval %ds.", c->id, every);
+        log_line("SCHEDULER", "Cron %d registered by %s (every %ds)", c->id, p->user, every);
+    } else {
+        // allocate a new Job struct, assign next sequential ID, and set initial state (QUEUED or WAITING)
+        // also logs: "Job <id> SUBMITTED by <user> -> <state>"
+        Job *j = create_job(s, &spec, p->user);
 
-    // send success reply to client with the initial state (QUEUED) and assigned job ID
-    reply(p, "Job submitted (%s). Job ID assigned: %d", job_state_name(j->state), j->id);
+        // send success reply to client with the initial state and assigned job ID
+        reply(p, "Job submitted (%s). Job ID assigned: %d", job_state_name(j->state), j->id);
+        // immediately promote or cancel if dependencies are already satisfied or failed
+        resolve_dependencies(s);
+    }
 
 done:
     // clean up dependencies heap memory if anything was allocated
-    // (spec.dependencies is NULL in M1, but this guarantees clean cleanup on all exit paths)
+    // (create_job deep-copies dependencies; cron templates always have dependencies == NULL)
     free(spec.dependencies);
 }
 

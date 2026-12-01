@@ -101,6 +101,8 @@ struct Worker{
 // A recurring job template, not a job
 // it remembers run this job every N seconds and the scheduler stamps out a fresh ordinary job from it each time its due 
 typedef struct Cron{
+    // basically cron is a job that is supposed to repeat every x seconds and so every time the
+    // time >= due this spawns a new job
     int id; // template ID
     int interval; // second between copies
     int runs; // how many copies have been injected so far
