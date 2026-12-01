@@ -408,6 +408,18 @@ void runs_tick(WorkerRuntime *w)
             {
                 run->reaped = true;
                 snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
+
+                //store the data between the heartbeats if process exited
+                //the biggest memory the job ever used from ru_maxrss, reports in kb convert to mb
+                uint64_t peak = (uint64_t)run->usage.ru_maxrss;
+                #ifndef __APPLE__
+                peak *= 1024;
+                #endif
+                if (peak > run->peak_ram)
+                run->peak_ram = peak;
+                run->faults = (uint64_t)(run->usage.ru_minflt + run->usage.ru_majflt);
+                run->cpu_ms = (uint64_t)(run->usage.ru_utime.tv_sec + run->usage.ru_stime.tv_sec) * 1000 +
+                              (uint64_t)(run->usage.ru_utime.tv_usec + run->usage.ru_stime.tv_usec) / 1000;
             }
             else if (run->stopping == STOP_NONE && now - run->started >= run->seconds)
             run_stop(w, run, STOP_TIMEOUT);

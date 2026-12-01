@@ -79,4 +79,7 @@ void cache_free(WorkerRuntime *w);
 // send the scheduler an update saying the worker is alive and how its jobs are doing
 void send_heartbeat(WorkerRuntime *w);
 
+
+void read_telemetry(Run *run);
+
 #endif
