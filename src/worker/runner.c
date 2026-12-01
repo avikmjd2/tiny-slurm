@@ -84,6 +84,57 @@ static void fail_setup(Run *run, const char *operation)
     run->exit_status = 126 << 8;
 }
 
+
+#define JOB_NPROC_LIMIT 64
+
+// RLIMIT_NPROC counts every process (every thread, on Linux) of the real user.
+// As root the job runs as nobody and gets exactly JOB_NPROC_LIMIT.
+// Without root it shares your account, so give the same headroom on top of what it already uses.
+static rlim_t user_task_count(uid_t uid)
+{
+    rlim_t count = 0;
+    #ifdef __linux__
+    DIR *proc = opendir("/proc");
+    if (!proc)
+        return 0;
+    struct dirent *entry;
+    while ((entry = readdir(proc)))
+    {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        char path[300], line[256];
+        snprintf(path, sizeof(path), "/proc/%s/status", entry->d_name);
+        FILE *file = fopen(path, "r");
+        if (!file)
+            continue;
+        unsigned long real = (unsigned long)-1, threads = 0;
+        while (fgets(line, sizeof(line), file))
+        {
+            if (!strncmp(line, "Uid:", 4))
+                sscanf(line + 4, "%lu", &real);
+            else if (!strncmp(line, "Threads:", 8))
+                sscanf(line + 8, "%lu", &threads);
+        }
+        fclose(file);
+        if (real == (unsigned long)uid)
+            count += threads ? threads : 1;
+    }
+    closedir(proc);
+    #elif defined(__APPLE__)
+    int bytes = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
+    if (bytes > 0)
+    count = (rlim_t)(bytes / (int)sizeof(pid_t));
+    #else
+    (void)uid;
+#endif
+    return count;
+}
+
+static rlim_t job_nproc_limit(WorkerRuntime *w)
+{
+    return w->root ? JOB_NPROC_LIMIT : user_task_count(getuid()) + JOB_NPROC_LIMIT;
+}
+
 static void apply_limit(int resource, rlim_t soft, rlim_t hard)
 {
     struct rlimit inherited;
@@ -98,7 +149,7 @@ static void apply_limit(int resource, rlim_t soft, rlim_t hard)
 
 }
 
-static void child_exec(WorkerRuntime* w, Run* run, const char* program)
+static void child_exec(WorkerRuntime* w, Run* run, const char* program,rlim_t nproc)
 {
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
@@ -177,9 +228,10 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program)
     #ifdef __linux__
     apply_limit(RLIMIT_AS, (rlim_t)run->ram_limit * 1048576 + ADDRESS_SPACE_SLACK, (rlim_t)run->ram_limit * 1048576 + ADDRESS_SPACE_SLACK);
     #endif
-    apply_limit(RLIMIT_NPROC,64,64);
+    // apply_limit(RLIMIT_NPROC,64,64);
     apply_limit(RLIMIT_CORE,0,0);
     apply_limit(RLIMIT_FSIZE, OUTPUT_LIMIT_BYTES,OUTPUT_LIMIT_BYTES);
+    apply_limit(RLIMIT_NPROC,nproc,nproc);
 
     char *arguments[] = {(char*)program,NULL};
     execvp(program,arguments);
@@ -294,6 +346,7 @@ void run_start(WorkerRuntime* w, Run* run)
         return;
     }
 
+    rlim_t nproc = job_nproc_limit(w);
     pid_t child = fork();
 
     if(child<0)
@@ -308,7 +361,7 @@ void run_start(WorkerRuntime* w, Run* run)
     {
         close(status[0]); //close read end
         setup_fd = status[1];
-        child_exec(w,run, executable);
+        child_exec(w,run, executable,nproc);
     }
 
     close(status[1]); //close write end

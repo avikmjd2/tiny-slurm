@@ -39,7 +39,36 @@ CacheEntry* cache_find(WorkerRuntime* w, const char* hash)
 //algorithm to be implemented
 void cache_prune(WorkerRuntime *w)
 {
-    (void)w;
+    uint64_t total = 0;
+    for(CacheEntry *e = w->cache;e;e=e->next)
+    total+=e->size;
+
+    bool changed = false;
+    while(total>w->cache_limit)
+    {
+        CacheEntry **victim = NULL;
+        for(CacheEntry **link = &w->cache; *link; link = &(*link)->next)
+        {
+            CacheEntry *e = *link;
+            if (e == w->newest || e->references > 0)
+            continue;
+            if (!victim ||e->used<(*victim)->used)
+            victim = link;
+
+        }
+
+        if(!victim) break;
+        CacheEntry *e = *victim;
+
+        if(unlink(e->path)&&errno!=ENOENT)
+        break;
+
+        log_line(w->tag, "Cache evicted %s (least recently used)", e->hash);
+        total -= e->size;
+        *victim = e->next;
+        free(e);
+        changed = true;
+    }
 }
 
 
