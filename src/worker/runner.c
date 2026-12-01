@@ -424,6 +424,53 @@ void run_start(WorkerRuntime* w, Run* run)
 
 }
 
+static bool same_checkpoint(const struct stat *a, const struct stat *b)
+{
+    #ifdef __APPLE__
+    bool same_time = a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+    #else
+    bool same_time = a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+    #endif
+    return same_time && a->st_size == b->st_size && a->st_ino == b->st_ino;
+}
+
+// Upload the job's checkpoint/state to the scheduler when it changed since the last look.
+static void send_checkpoint(WorkerRuntime *w, Run *run)
+{
+    if (!*run->directory)
+        return;
+    char path[PATH_MAX];
+    if (!job_path(run, "checkpoint/state", path))
+        return;
+
+    // lstat: a symlink planted by the job is ignored
+    struct stat st;
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size > MAX_CHECKPOINT)
+        return;
+    if (run->checkpoint_seen && same_checkpoint(&st, &run->checkpoint_stat))
+        return;
+
+    Buffer bytes = {0};
+    if (!read_job_file(path, &bytes, MAX_CHECKPOINT))
+    {
+        buffer_free(&bytes);
+        return;
+    }
+    Buffer message = {0};
+    put_u32(&message, (uint32_t)run->id);
+    put_u32(&message, (uint32_t)run->generation);
+    put_blob(&message, bytes.data, bytes.len);
+    connection_send(&w->connection, M_CHECKPOINT, &message);
+    buffer_free(&message);
+    buffer_free(&bytes);
+
+    run->checkpoint_stat = st;
+    run->checkpoint_seen = true;
+    log_line(w->tag, "Job %d checkpoint sent (%lld bytes)", run->id, (long long)st.st_size);
+}
+
+
+
 static bool send_output(WorkerRuntime* w, Run* run)
 {
     if (run->output_fd < 0)
@@ -647,6 +694,8 @@ void runs_tick(WorkerRuntime *w)
             }
 
         }
+
+        send_checkpoint(w, run);
 
         bool output_sent = send_output(w,run);
 
