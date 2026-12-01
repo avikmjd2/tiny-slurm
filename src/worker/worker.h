@@ -56,7 +56,6 @@ typedef struct
     gid_t job_gid;
     CacheEntry *cache, *newest;
     Run *runs;
-    double memory_checked;
 } WorkerRuntime;
 
 Run *run_find(WorkerRuntime *w, int id, int generation, bool create);

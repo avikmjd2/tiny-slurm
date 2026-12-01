@@ -254,7 +254,7 @@ void run_start(WorkerRuntime* w, Run* run)
             request_transfer(w,run,"not found");
             return;
         }
-        if(!copy_file(run->program->path,prctl,0555))
+        if(!copy_file(run->program->path,program,0555))
         {
             if(access(run->program->path,R_OK))
             {
@@ -382,8 +382,28 @@ static bool send_output(WorkerRuntime* w, Run* run)
 
 static void diagnosis(Run *run, char *out, size_t size, bool *success)
 {
-    *success=false;
-    if(*run->error)
+    *success = false;
+    switch (run->stopping)
+    {
+    case STOP_TIMEOUT:
+        snprintf(out, size, "Wall-clock timeout exceeded (%ds limit)", run->seconds);
+        return;
+    case STOP_MEMORY:
+        snprintf(out, size, "Memory limit exceeded (%dMB limit)", run->ram_limit);
+        return;
+    case STOP_CANCEL:
+        snprintf(out, size, "Cancelled by user");
+        return;
+    case STOP_PREEMPT:
+        snprintf(out, size, "Preempted for priority 1 job");
+        return;
+    case STOP_MIGRATE:
+        snprintf(out, size, "Stopped for migration");
+        return;
+    default:
+        break;
+    }
+    if (*run->error)
     {
         snprintf(out, size, "%s", run->error);
         return;
@@ -391,17 +411,38 @@ static void diagnosis(Run *run, char *out, size_t size, bool *success)
     if (WIFEXITED(run->exit_status))
     {
         int code = WEXITSTATUS(run->exit_status);
-        *success = code==0;
+        *success = code == 0;
         if (!code)
-        snprintf(out, size, "Completed successfully (exit code 0)");
+            snprintf(out, size, "Completed successfully (exit code 0)");
         else
-        snprintf(out, size, "Exited with code %d", code);
+            snprintf(out, size, "Exited with code %d%s", code,
+                     code == 127 ? " (command not found or could not be started)"
+                     : code == 126 ? " (job setup or permission error)"
+                     : "");
     }
     else if (WIFSIGNALED(run->exit_status))
-    snprintf(out, size, "Terminated by signal %d", WTERMSIG(run->exit_status));
+    {
+        int number = WTERMSIG(run->exit_status);
+        if (number == SIGXCPU)
+        {
+            snprintf(out, size, "Wall-clock timeout exceeded (%ds limit)", run->seconds);
+            return;
+        }
+        if (number == SIGXFSZ)
+        {
+            snprintf(out, size, "Output size limit exceeded (%d MB limit)", (int)(OUTPUT_LIMIT_BYTES / (1024 * 1024)));
+            return;
+        }
+        const char *name = number == SIGSEGV ? "SIGSEGV - Segmentation Fault"
+                         : number == SIGFPE ? "SIGFPE - Floating Point Exception"
+                         : number == SIGKILL ? "SIGKILL - Killed"
+                         : number == SIGABRT ? "SIGABRT - Aborted"
+                         : number == SIGTERM ? "SIGTERM - Terminated"
+                         : strsignal(number);
+        snprintf(out, size, "Terminated by signal %d (%s)", number, name ? name : "Unknown signal");
+    }
     else
-    snprintf(out, size, "Unknown process termination");
-
+        snprintf(out, size, "Unknown process termination");
 }
 
 static void finish_run(WorkerRuntime *w, Run *run)
@@ -441,6 +482,7 @@ static void finish_run(WorkerRuntime *w, Run *run)
         log_line(w->tag, "Job %d: could not fully remove %s", run->id, run->directory);
         run->directory[0] = 0;
     }
+    cache_prune(w);
 }
 
 void run_stop(WorkerRuntime *w, Run *run, enum StopReason reason)
@@ -470,7 +512,24 @@ void runs_tick(WorkerRuntime *w)
             {
                 run->reaped = true;
                 kill(-run->pid,SIGKILL);
+
+                uint64_t peak = (uint64_t)run->usage.ru_maxrss;
+                #ifndef __APPLE__
+                peak *= 1024;
+                #endif
+                if (peak > run->peak_ram) run->peak_ram = peak;
+                
+                run->faults = (uint64_t)(run->usage.ru_minflt + run->usage.ru_majflt);
+                run->cpu_ms = (uint64_t)(run->usage.ru_utime.tv_sec + run->usage.ru_stime.tv_sec) * 1000 +
+                              (uint64_t)(run->usage.ru_utime.tv_usec + run->usage.ru_stime.tv_usec) / 1000;
             }
+            else if (done<0 && errno==ECHILD)
+            {
+                run->reaped = true;
+                snprintf(run->error, sizeof(run->error), "Child process disappeared before waitpid");
+            }
+
+
             else if (done<0 && errno==ECHILD)
             {
                 run->reaped = true;
