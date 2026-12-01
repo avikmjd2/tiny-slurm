@@ -1,12 +1,12 @@
 #include "worker/worker.h"
 #include <pwd.h>
+#include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <errno.h>
-#include <poll.h>
 
 static volatile sig_atomic_t drain_requested, exit_requested;
 
@@ -173,36 +173,29 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
     message->bad = true;
 }
 
-
-static void stdin_commands(bool *enabled)
-{
+// read local commands so typing drain asks the worker to finish its jobs and leave
+static void stdin_commands(bool *enabled) {
     static char line[256];
     static size_t used;
     char input[256];
     ssize_t n = read(STDIN_FILENO, input, sizeof(input));
-    if (n <= 0)
-    {
+    if (n <= 0) {
         if (!n || errno != EINTR)
-         *enabled = false;
+            *enabled = false;
         return;
     }
-    for (ssize_t i = 0; i < n; i++)
-    {
-        if (input[i] == '\n')
-        {
+    for (ssize_t i = 0; i < n; i++) {
+        if (input[i] == '\n') {
             line[used] = 0;
             if (!strcmp(line, "drain") || !strcmp(line, "drain\r"))
-            drain_requested = 1;
+                drain_requested = 1;
             else if (used)
-            log_line("WORKER", "Local command must be: drain");
+                log_line("WORKER", "Local command must be: drain");
             used = 0;
-        }
-        else if (used + 1 < sizeof(line))
+        } else if (used + 1 < sizeof(line))
             line[used++] = input[i];
     }
 }
-
-
 
 int main(int argc, char **argv)
 {
@@ -246,81 +239,106 @@ int main(int argc, char **argv)
     log_line(w.tag, "WARNING: Worker is not root; jobs run without privilege-dropping or chown. " "Use sudo for isolation.");
 
     
-        if (!cache_init(&w))
-    {
+    // keep the cache across connections so we can tell each scheduler what we have
+    if (!cache_init(&w)) {
         cache_free(&w);
         return 1;
     }
-
-    int fd = find_scheduler(w.tag, w.discovery_port, w.fallback_ip, w.fallback_port);
-    if (fd < 0)
-    {
-        cache_free(&w);
-        return 1;
-    }
-    connection_init(&w.connection, fd);
-    Buffer registration = {0};
-    put_u32(&registration, (uint32_t)w.cores);
-    put_u32(&registration, (uint32_t)w.ram);
-    put_u32(&registration, (uint32_t)w.gpu);
-    cache_inventory(&w, &registration);
-    connection_send(&w.connection, M_REGISTER, &registration);
-    buffer_free(&registration);
-
-    bool stdin_enabled = true, drain_sent = false;
-    double heartbeat_at = 0, handshake_at = monotime();
-    while (!w.connection.failed && !exit_requested)
-    {
-        if (drain_requested && !w.draining)
-        {
-            w.draining = true;
-            log_line(w.tag, "ALIVE -> DRAINING. Draining initiated locally.");
-        }
-        if (w.draining && w.registered && !drain_sent)
-        {
-            connection_send(&w.connection, M_DRAIN, NULL);
-            drain_sent = true;
-        }
-        struct pollfd fds[2] = {{.fd = w.connection.fd, .events = POLLIN},
-                                {.fd = stdin_enabled ? STDIN_FILENO : -1, .events = POLLIN}};
-        if (w.connection.output.len > w.connection.sent)
-            fds[0].events |= POLLOUT;
-        int ready = poll(fds, 2, 100);
-        if (ready < 0 && errno != EINTR)
-        {
-            w.connection.failed = true;
-            break;
-        }
-        if (fds[0].revents & POLLIN)
-        connection_read(&w.connection, worker_message, &w);
-        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
-        w.connection.failed = true;
-        if (fds[1].revents & (POLLIN | POLLHUP))
-        stdin_commands(&stdin_enabled);
-        runs_tick(&w);
-        if (w.registered && monotime() - heartbeat_at >= HEARTBEAT_SECONDS)
-        {
-            send_heartbeat(&w);
-            heartbeat_at = monotime();
-        }
-        if (!w.registered && monotime() - handshake_at > 10)
-        w.connection.failed = true;
-        connection_flush(&w.connection);
-        if (w.draining && drain_sent && !active_runs(&w) && !w.connection.output.len)
-        {
-            log_line(w.tag, "Drain complete (0 active jobs). Exiting gracefully.");
-            exit_requested = 1;
-        }
-    }
-
-    if (exit_requested && active_runs(&w))
-    log_line(w.tag, "Exit requested: killing %d active job(s).", active_runs(&w));
+    bool stdin_enabled = true, first_connection = true;
     int result = 0;
-    if (!exit_requested)
-    {
-        log_line(w.tag, "Scheduler connection lost; killing active jobs and exiting.");
-        result = 1;
+    // each pass connects to a scheduler and registers this worker again
+    while (!exit_requested) {
+        // forget the old registration, the scheduler will give us a new id
+        strcpy(w.tag, "WORKER");
+        w.registered = false;
+        w.id = 0;
+        // try discovery first, then the fallback address if discovery fails
+        int fd = find_scheduler(w.tag, w.discovery_port, w.fallback_ip, w.fallback_port);
+        if (fd < 0) {
+            // if we cannot connect at startup, exit with an error
+            if (first_connection) {
+                result = 1;
+                break;
+            }
+            // after a disconnect, keep retrying unless we were asked to leave
+            if (drain_requested)
+                break;
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        first_connection = false;
+        connection_init(&w.connection, fd);
+        // send our capacity and cached hashes as the first message
+        Buffer registration = {0};
+        put_u32(&registration, (uint32_t)w.cores);
+        put_u32(&registration, (uint32_t)w.ram);
+        put_u32(&registration, (uint32_t)w.gpu);
+        cache_inventory(&w, &registration);
+        connection_send(&w.connection, M_REGISTER, &registration);
+        buffer_free(&registration);
+        // give the scheduler ten seconds to accept our registration
+        double heartbeat_at = 0, handshake_at = monotime();
+        bool drain_sent = false;
+        // handle messages and running jobs until this connection ends
+        while (!w.connection.failed && !exit_requested) {
+            // ctrl+c or the drain command means finish existing jobs and leave
+            if (drain_requested && !w.draining) {
+                w.draining = true;
+                log_line(w.tag, "ALIVE -> DRAINING. Draining initiated locally.");
+            }
+            // tell the scheduler once so it stops assigning us new jobs
+            if (w.draining && w.registered && !drain_sent) {
+                connection_send(&w.connection, M_DRAIN, NULL);
+                drain_sent = true;
+            }
+            // watch the scheduler connection and local terminal together
+            struct pollfd fds[2] = {{.fd = w.connection.fd, .events = POLLIN},
+                                    {.fd = stdin_enabled ? STDIN_FILENO : -1, .events = POLLIN}};
+            // only ask to write when we have bytes waiting to be sent
+            if (w.connection.output.len > w.connection.sent)
+                fds[0].events |= POLLOUT;
+            int ready = poll(fds, 2, 100);
+            if (ready < 0 && errno != EINTR) {
+                w.connection.failed = true;
+                break;
+            }
+            // pass incoming messages to the worker receiver
+            if (fds[0].revents & POLLIN)
+                connection_read(&w.connection, worker_message, &w);
+            if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+                w.connection.failed = true;
+            if (fds[1].revents & (POLLIN | POLLHUP))
+                stdin_commands(&stdin_enabled);
+            // collect finished jobs and send their output and final reports
+            runs_tick(&w);
+            // keep telling the scheduler we are alive while connected
+            if (w.registered && monotime() - heartbeat_at >= HEARTBEAT_SECONDS) {
+                send_heartbeat(&w);
+                heartbeat_at = monotime();
+            }
+            // reconnect if the scheduler never replies to our registration
+            if (!w.registered && monotime() - handshake_at > 10)
+                w.connection.failed = true;
+            connection_flush(&w.connection);
+            // leave once all jobs are done and their messages have been sent
+            if (w.draining && drain_sent && !active_runs(&w) && !w.connection.output.len) {
+                log_line(w.tag, "Drain complete (0 active jobs). Exiting gracefully.");
+                exit_requested = 1;
+            }
+        }
+        if (exit_requested && active_runs(&w))
+            log_line(w.tag, "Exit requested: killing %d active job(s).", active_runs(&w));
+        if (!exit_requested)
+            log_line(w.tag,
+                     "Scheduler connection lost; killing active jobs, then rediscovering and "
+                     "registering with a new ID.");
+        // kill and reap old jobs before registering again with a new id
+        runs_destroy(&w);
+        connection_close(&w.connection);
+        if (w.draining || drain_requested)
+            break;
     }
+    // clean up whether we stopped normally or lost the scheduler
     runs_destroy(&w);
     connection_close(&w.connection);
     cache_free(&w);
