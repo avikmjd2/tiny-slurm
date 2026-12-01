@@ -238,6 +238,11 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
             // if read successfully, forward to command dispatcher
             if(buffer_done(message))
                 handle_command(p, command);
+        } else if (type == M_UNFOLLOW && buffer_done(message)) {
+            // user pressed ctrl+c, stop sending them live logs and send back "Follow stopped"; the job keeps running
+            log_line("SCHEDULER", "Client '%s' stopped following Job %d", p->user, p->following);
+            p->following = 0;
+            connection_text(&p->connection, M_FOLLOW_END, "-- Follow stopped --");
         }else{
             // reject any invalid message type from client
             message->bad = true;
