@@ -20,6 +20,7 @@ typedef struct CacheEntry
     uint64_t size;
     double used;                 //last use, wall-clock seconds, the LRU key
     int references;              //running jobs using it; non-zero = pinned, never evicted
+    bool verified;               //content hash already checked since this worker started
     struct CacheEntry *next;
 } CacheEntry;
 
@@ -84,4 +85,8 @@ void send_heartbeat(WorkerRuntime *w);
 
 void read_telemetry(Run *run);
 
+void cache_touch(CacheEntry *entry);
+void cache_prune(WorkerRuntime *w);
+void cache_notify(WorkerRuntime *w);
+void cache_forget(WorkerRuntime *w, CacheEntry *entry);
 #endif
