@@ -69,6 +69,8 @@ void cache_prune(WorkerRuntime *w)
         free(e);
         changed = true;
     }
+    if(changed)
+    cache_notify(w);
 }
 
 
