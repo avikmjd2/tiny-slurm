@@ -169,8 +169,9 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program,rlim_t np
     _exit(126);
     #endif
 
-    char output[PATH_MAX];
-    if (!job_path(run, "output.log", output))
+    char output[PATH_MAX], checkpoint[PATH_MAX], state[PATH_MAX];
+    if (!job_path(run, "output.log", output) || !job_path(run, "checkpoint", checkpoint) ||
+        !job_path(run, "checkpoint/state", state))
     {
         errno = ENAMETOOLONG;
         child_error("job path");
@@ -196,14 +197,11 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program,rlim_t np
 
     if(w->root)
     {
-        char checkpoint[PATH_MAX];
-        if(!job_path(run,"checkpoint",checkpoint))
-        {
-            errno = ENAMETOOLONG;
-            child_error("job path");
-        }
         if(chown(run->directory,w->job_uid,w->job_gid) || chown(output, w->job_uid, w->job_gid) ||
             chown(checkpoint, w->job_uid, w->job_gid)) child_error("chown job directory");
+        // a restored checkpoint must belong to the job, so it can replace it
+        if(access(state, F_OK) == 0 && chown(state, w->job_uid, w->job_gid))
+        child_error("chown restored checkpoint");
 
         if(setgroups(0,NULL)||setgid(w->job_gid)||setuid(w->job_uid))
         child_error("drop privileges");
@@ -232,6 +230,10 @@ static void child_exec(WorkerRuntime* w, Run* run, const char* program,rlim_t np
     apply_limit(RLIMIT_CORE,0,0);
     apply_limit(RLIMIT_FSIZE, OUTPUT_LIMIT_BYTES,OUTPUT_LIMIT_BYTES);
     apply_limit(RLIMIT_NPROC,nproc,nproc);
+
+    // only the child gets this variable, the worker's own environment stays clean
+    if (setenv("OSN_CHECKPOINT_DIR", checkpoint, 1))
+    child_error("checkpoint environment");
 
     char *arguments[] = {(char*)program,NULL};
     execvp(program,arguments);
@@ -286,12 +288,28 @@ void run_start(WorkerRuntime* w, Run* run)
         fail_setup(run, "job paths");
         return;
     }
+
     if (mkdir(checkpoint, 0700) || !write_file(output, NULL, 0, 0600))
     {
         fail_setup(run, "prepare directory");
         return;
     }
     
+    // put the saved checkpoint where the job will look for it, before it starts
+    if (run->restore_present)
+    {
+        char state[PATH_MAX];
+        if (!job_path(run, "checkpoint/state", state) ||
+            !write_file(state, run->restore.data, run->restore.len, 0600))
+        {
+            fail_setup(run, "restore checkpoint");
+            return;
+        }
+        // mark it as already seen, so it is not uploaded straight back as a new checkpoint
+        if (!stat(state, &run->checkpoint_stat))
+            run->checkpoint_seen = true;
+    }
+
     char program[PATH_MAX];
     if (!job_path(run, "program", program))
     {
@@ -388,6 +406,8 @@ void run_start(WorkerRuntime* w, Run* run)
 
     run->pid=child;
     run->started = monotime();
+    // the job has started with its checkpoint, the copy is not needed any more
+    buffer_free(&run->restore);
     if(run->program)
     {
         run->program->references++;
@@ -529,6 +549,7 @@ static void finish_run(WorkerRuntime *w, Run *run)
     run->program->references--;
     run->program = NULL;
     run->finished = true;
+    buffer_free(&run->restore);
     if (*run->directory)
     {
         if (!remove_tree(run->directory))
@@ -653,6 +674,7 @@ void runs_destroy(WorkerRuntime *w)
         if (*run->directory)
         remove_tree(run->directory);
         
+        buffer_free(&run->restore);
         free(run);
     }
 }
