@@ -171,6 +171,133 @@ void scheduler_timers(Scheduler *s){
     }
 }
 
+
+//WB AVIK
+// Sort order for preemption victims: lowest priority first (the larger number), newest first among equals
+static int victim_order(const void *left, const void *right)
+{
+    const Job *a = *(Job *const *)left, *b = *(Job *const *)right;
+    if (a->spec.priority != b->spec.priority)
+    return b->spec.priority - a->spec.priority;
+    return (b->id > a->id) - (b->id < a->id);
+}
+
+// What preempting jobs on one worker would cost
+typedef struct
+{
+    Worker *worker;
+    size_t last;      // index of the last victim in the sorted array, the plan is victims[0..last] on this worker
+    int count, cores; // how many jobs it kills, how many cores it takes away
+    int importance;   // priority number of the most important victim (a bigger number is less important)
+} Plan;
+
+// Is plan a less harmful than plan b? Spare the most important work, then kill fewer jobs,
+// then take fewer cores, and break the tie with the lower worker ID so the result is always the same.
+static bool better_plan(const Plan *a, const Plan *b)
+{
+    if (a->importance != b->importance)
+    return a->importance > b->importance;
+    if (a->count != b->count)
+    return a->count < b->count;
+    if (a->cores != b->cores)
+    return a->cores < b->cores;
+    return a->worker->id < b->worker->id;
+}
+
+// A priority 1 job found no worker with room. Stop just enough preemptible jobs on one worker.
+static bool try_preemption(Scheduler *s, Job *urgent)
+{
+    if (urgent->effective_priority != 1)
+        return false;
+
+    // A previous pass may already have asked for victims for this job, wait for them to stop
+    for (Job *j = s->jobs; j; j = j->next)
+    {
+        if (j->hold_for == urgent->id && j->state == RUNNING)
+        return true;
+    }
+
+    // Candidates: running, preemptible and not already being stopped
+    size_t count = 0;
+    for (Job *j = s->jobs; j; j = j->next)
+    {
+        if (j->state == RUNNING && j->spec.preemptible && j->stopping == STOP_NONE)
+         count++;
+
+    }
+    if (!count)
+    return false;
+
+    Job **victims = xcalloc(count, sizeof(*victims));
+    size_t n = 0;
+    for (Job *j = s->jobs; j; j = j->next)
+    {
+        if (j->state == RUNNING && j->spec.preemptible && j->stopping == STOP_NONE)
+        victims[n++] = j;
+    }
+    qsort(victims, n, sizeof(*victims), victim_order);
+
+    // For every worker, take the shortest prefix of its victims that makes room in cores, RAM and GPU
+    Plan best = {0};
+    int found = 0;
+    for (Worker *w = s->workers; w; w = w->next)
+    {
+        if (w->state != ALIVE || !w->peer || w->peer->connection.failed)
+        continue;
+        int cores, ram, gpu, jobs;
+        worker_usage(s, w, &cores, &ram, &gpu, &jobs);
+        int free_cores = w->cores - cores, free_ram = w->ram - ram, free_gpu = w->gpu - gpu;
+
+        Plan plan = {.worker = w};
+        bool fits = false;
+        for (size_t i = 0; i < n && !fits; i++)
+        {
+            Job *j = victims[i];
+            if (j->worker != w)
+            continue;
+            free_cores += j->spec.cores;
+            free_ram += j->spec.ram;
+            free_gpu += j->spec.gpu;
+            plan.count++;
+            plan.cores += j->spec.cores;
+            plan.importance = j->spec.priority;
+            plan.last = i;
+            fits = urgent->spec.cores <= free_cores && urgent->spec.ram <= free_ram &&
+                   urgent->spec.gpu <= free_gpu;
+        }
+        if (!fits)
+        continue;
+        found++;
+        if (found == 1 || better_plan(&plan, &best))
+            best = plan;
+    }
+
+    if (!found)
+    {
+        free(victims);
+        return false;
+    }
+
+    // Stop the victims of the chosen plan. They are held back until the urgent job has started.
+    if (found > 1)
+    log_line("SCHEDULER", "Preemption for Job %d: %d workers could make room, chose Worker %d (%d job(s), %d core(s))",
+                 urgent->id, found, best.worker->id, best.count, best.cores);
+    for (size_t i = 0; i <= best.last; i++)
+    {
+        Job *j = victims[i];
+        if (j->worker != best.worker)
+        continue;
+        j->hold_for = urgent->id;
+        stop_job(j, STOP_PREEMPT);
+        log_line("SCHEDULER", "Preempting Job %d on Worker %d for priority 1 Job %d",
+                 j->id, best.worker->id, urgent->id);
+    }
+    free(victims);
+    return true;
+}
+//WB AVIK ENDS
+
+
 void scheduling_pass(Scheduler *s){
     resolve_dependencies(s);
 
