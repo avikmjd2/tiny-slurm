@@ -168,8 +168,9 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
                 return;
             }
             // if the scheduler thought we had it cached, make sure the file is actually on disk and readable
-            if (!program || access(program->path, R_OK)) {
-            // drop the stale entry so it no longer counts toward the cache size
+            if (!program || access(program->path, R_OK)) 
+            {
+                // drop the stale entry so it no longer counts toward the cache size, if externally someone deleted it 
                 if (program)
                 cache_forget(w, program);
 
