@@ -12,7 +12,7 @@ SCHEDULER = src/scheduler/main.c src/scheduler/model.c src/scheduler/commands.c 
 WORKER = src/worker/main.c src/worker/cache.c src/worker/runner.c src/worker/telemetry.c
 
 .PHONY: all clean test test-ipc test-network sanitize
-all: scheduler worker client examples/job
+all: scheduler worker client
 scheduler: $(COMMON) $(SCHEDULER) $(wildcard src/common/*.h src/scheduler/*.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(COMMON) $(SCHEDULER) $(LDFLAGS) $(LDLIBS) -o $@
 worker: $(COMMON) $(WORKER) $(wildcard src/common/*.h src/worker/*.h)
