@@ -98,6 +98,24 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
         log_line(w->tag, "Heartbeat active. Waiting for jobs...");
         return;
     }
+    // scheduler is sending us a saved checkpoint right before M_ASSIGN so the job can resume where it left off
+    if (type == M_RESTORE) {
+        int id = (int)get_u32(message), generation = (int)get_u32(message);
+        size_t size;
+        const unsigned char *data = get_blob(message, &size);
+        if (!buffer_done(message) || size > MAX_CHECKPOINT || id <= 0 || generation <= 0) {
+            message->bad = true;
+            return;
+        }
+        // hold the checkpoint bytes on the Run record for (id, generation) until M_ASSIGN starts it
+        Run *run = run_find(w, id, generation, true);
+        if (!run->finished && !run->pid) {
+            run->restore.len = 0;
+            buffer_append(&run->restore, data, size);
+            run->restore_present = true;
+        }
+        return;
+    }
     // scheduler is assigning a job to this worker
     if (type == M_ASSIGN) {
         // generation identifies this particular execution of the job, it changes on every dispatch

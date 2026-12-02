@@ -519,6 +519,22 @@ void handle_command(Peer *p, const char *command) {
             resolve_dependencies(p->scheduler);
         }
         reply(p, "Cancellation requested for Job %d by %s.", id, p->user);
+    } else if (!strcmp(words[0], "migrate") && count == 2) {
+        // only running jobs that are not already stopping can be migrated to another worker
+        if (j->state != RUNNING || j->stopping != STOP_NONE) {
+            reply(p, "ERROR: Job %d is not RUNNING or is already stopping.", id);
+            return;
+        }
+        // ask the worker to stop gracefully (SIGTERM first) so the job can save a final checkpoint before moving:
+        // - a random program (like sleep or ls) ignores OSN_CHECKPOINT_DIR and SIGTERM, exits immediately, and restarts from scratch on the new worker
+        // - a checkpoint-aware program (like examples/job.c) checks getenv("OSN_CHECKPOINT_DIR"), catches SIGTERM to save one last checkpoint, and resumes from it
+        stop_job(j, STOP_MIGRATE);
+        reply(p,
+              "Migrating Job %d off Worker %d. It will resume from checkpoint #%u (or its final "
+              "checkpoint).",
+              id,
+              j->worker->id,
+              j->checkpoint_number);
     }
     // unrecognized command or invalid argument count
     else

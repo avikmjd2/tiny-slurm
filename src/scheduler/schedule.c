@@ -179,7 +179,7 @@ void scheduler_timers(Scheduler *s){
         c->runs++;
         // move next due time forward by a fixed interval so runs stay on schedule
         c->due += c->interval;
-        
+
         // notify the owner and log which job number was spawned
         owner_event(s, j, "Cron %d injected Job %d (run #%d).", c->id, j->id, c->runs);
         log_line("SCHEDULER",
@@ -450,6 +450,15 @@ void send_assignment(Scheduler *s, Job *j, bool force_binary) {
 
     // buffer to serialize the assignment network message
     Buffer b = {0};
+
+    // send the latest saved checkpoint BEFORE M_ASSIGN so it doesnt start from step 0 but rather the checkpoint
+    if (j->checkpoint_number) {
+        put_u32(&b, j->id);
+        put_u32(&b, j->generation);
+        put_blob(&b, j->checkpoint.data, j->checkpoint.len);
+        connection_send(connection, M_RESTORE, &b);
+        buffer_free(&b);
+    }
 
     // get pointer to cached executable artifact (or NULL if system command)
     Artifact *a = j->spec.artifact;
