@@ -244,8 +244,22 @@ static void submit(Peer *p, int count, char **words) {
         // also logs: "Job <id> SUBMITTED by <user> -> <state>"
         Job *j = create_job(s, &spec, p->user);
 
-        // send success reply to client with the initial state and assigned job ID
-        reply(p, "Job submitted (%s). Job ID assigned: %d", job_state_name(j->state), j->id);
+        // if the job is WAITING on dependencies, list those job IDs in the submit reply
+        char note[256] = "";
+        if (j->state == WAITING) {
+            size_t len = (size_t)snprintf(note, sizeof(note), " (WAITING on Job");
+            for (size_t i = 0; i < j->spec.dependency_count && len < sizeof(note) - 16; i++)
+                len += (size_t)snprintf(note + len,
+                                        sizeof(note) - len,
+                                        "%s %d",
+                                        i ? "," : "",
+                                        j->spec.dependencies[i]);
+            snprintf(note + len, sizeof(note) - len, ")");
+        }
+        // prints waiting on job 10, 11, 12 
+
+        // send success reply to client with optional WAITING note and assigned job ID
+        reply(p, "Job submitted%s. Job ID assigned: %d", note, j->id);
         // immediately promote or cancel if dependencies are already satisfied or failed
         resolve_dependencies(s);
     }
@@ -266,6 +280,9 @@ static void nodes(Peer *p) {
 
     // iterate through all registered workers in the scheduler's linked list
     for (Worker *w = p->scheduler->workers; w; w = w->next) {
+        // skip workers that finished draining and already disconnected
+        if (w->departed)
+            continue;
         // variables to receive current resource usage from running jobs
         int cores, ram, gpu, jobs;
 

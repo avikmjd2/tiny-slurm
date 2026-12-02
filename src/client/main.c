@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <errno.h>
+#include <limits.h>
 
 typedef struct {
     Connection connection; // information about the connection like socket number and so on
@@ -166,7 +167,7 @@ static void client_message(void *context, uint32_t type, Buffer *message) {
     // login confirmed by scheduler
     if (type == M_WELCOME) {
         c->logged_in = true;
-        printf("[Client] Connected to Scheduler.\nLogged in as %s.\n", text);
+        printf("Logged in as %s.\n", text);
         prompt(c);
     // asynchronous state update or event
     } else if (type == M_EVENT) {
@@ -174,7 +175,11 @@ static void client_message(void *context, uint32_t type, Buffer *message) {
         prompt(c);
     // synchronous reply to a command
     } else if (type == M_RESPONSE) {
-        printf("[Client] %s\n", text);
+        // print multi-line blocks/tables as-is, and put [Client] on single-line replies
+        if (strchr(text, '\n'))
+            printf("%s\n", text);
+        else
+            printf("[Client] %s\n", text);
         // stop following logs if there was an error
         if (!strncmp(text, "ERROR:", 6))
             c->following = false;
@@ -213,6 +218,25 @@ static void command(Client *c, const char *line) {
     // check if this is logs with the follow flag so we can suppress prompt
     if (count == 3 && !strcmp(words[0], "logs") && !strcmp(words[2], "-f"))
         c->following = true;
+
+    // turn relative paths (like ./myjob) into full paths so the scheduler finds the file even if started in a different folder
+    char absolute[PATH_MAX];
+    // only rewrite if: 1) it's a submit command, 2) path has a '/' (so bare "ls" stays a PATH command),
+    // 3) it isn't already absolute, 4) realpath finds the file locally, and 5) result has no spaces/quotes/backslashes
+    if (count >= 2 && !strcmp(words[0], "submit") && strchr(words[1], '/') &&
+        words[1][0] != '/' && realpath(words[1], absolute) && !strpbrk(absolute, " \t\"'\\")) {
+        // start rebuilding the command line with "submit <full_path>"
+        char rebuilt[16384];
+        size_t len = (size_t)snprintf(rebuilt, sizeof(rebuilt), "submit %s", absolute);
+        // append all the remaining flags/values (like -cores 1 -ram 64 ...) separated by spaces
+        for (int i = 2; i < count && len < sizeof(rebuilt); i++)
+            len += (size_t)snprintf(rebuilt + len, sizeof(rebuilt) - len, " %s", words[i]);
+        // if the rebuilt command fit inside 16KB, send it; otherwise fall through and send the original line
+        if (len < sizeof(rebuilt)) {
+            connection_text(&c->connection, M_COMMAND, rebuilt);
+            return;
+        }
+    }
 
     // send the command line to the scheduler
     connection_text(&c->connection, M_COMMAND, line);
@@ -277,6 +301,9 @@ int main(int argc, char **argv) {
         // initialize connection on the socket
         connection_init(&c.connection, fd);
         c.logged_in = false;
+        // print connection message right away before asking for Username:
+        puts("[Client] Connected to Scheduler.");
+        fflush(stdout);
 
         // ask for username if not provided yet
         while (!*c.user && !terminated) {
