@@ -297,13 +297,53 @@ Artifact *load_artifact(Scheduler *s, const char *path) {
     return a;
 }
 
-// check whether a worker has an artifact with the given hash in its cache
+// check if this worker already has the program with this sha256 hash saved
 bool worker_has(Worker *w, const char *hash) {
-    // silence unused parameter warnings for now
-    (void)w;
-    (void)hash;
-    // return false so scheduler transfers binary until cache tracking lands
+    // if hash is empty, its a system command like "ls" so it is never cached
+    if (!hash || !*hash)
+        return false;
+    // hashes are stored back-to-back, 65 bytes each (64 letters + '\0'), so check each slot
+    for (size_t i = 0; i < w->hash_count; i++)
+        if (!strcmp((char *)w->hashes + 65 * i, hash))
+            return true;
     return false;
+}
+
+// delete one hash from our list of what this worker has saved (used when the worker says its file went missing)
+void worker_forget(Worker *w, const char *hash) {
+    for (size_t i = 0; i < w->hash_count; i++) {
+        // keep looking until we find the matching hash slot
+        if (strcmp((char *)w->hashes + 65 * i, hash))
+            continue;
+        // slide all the slots after it one spot to the left to overwrite it and shrink the count
+        memmove(w->hashes + 65 * i, w->hashes + 65 * (i + 1), 65 * (w->hash_count - i - 1));
+        w->hash_count--;
+        return;
+    }
+}
+
+// read the full list of hashes a worker sent us and replace our old list with it
+void set_worker_hashes(Worker *w, Buffer *message) {
+    // first number in the message tells us how many hashes are coming
+    uint32_t count = get_u32(message);
+    // make sure the worker isnt lying about a huge count (each hash needs at least 68 bytes in the message)
+    if (count > 100000 || count > (message->len - message->pos) / 68) {
+        message->bad = true;
+        return;
+    }
+    // build the new list in a separate memory block first so a broken message doesnt wipe our old list
+    unsigned char *hashes = xcalloc(count ? count : 1, 65);
+    for (uint32_t i = 0; i < count; i++)
+        get_text(message, (char *)hashes + i * 65, 65);
+    // if reading any hash failed, throw away the half-built list and keep the old one
+    if (message->bad) {
+        free(hashes);
+        return;
+    }
+    // everything read cleanly, so swap in the new list and free the old one
+    free(w->hashes);
+    w->hashes = hashes;
+    w->hash_count = count;
 }
 
 

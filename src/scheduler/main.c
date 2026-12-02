@@ -312,6 +312,27 @@ void scheduler_message(void *context, uint32_t type, Buffer *message) {
         }
         break;
     }
+    case M_CACHE_LIST:
+        // worker sent us an updated list of everything it currently has saved (after adding or deleting a cached program)
+        set_worker_hashes(p->worker, message);
+        break;
+    case M_CACHE_MISS: {
+        // worker says the cached program file went missing before running; check its still the same running job
+        Job *j = message_job(p, message);
+        char hash[65];
+        get_text(message, hash, sizeof(hash));
+        if (buffer_done(message) && j && j->spec.artifact &&
+            !strcmp(hash, j->spec.artifact->hash)) {
+            // remove that hash from our list and send the job again with the actual program bytes (doesnt count as a failed attempt)
+            worker_forget(p->worker, hash);
+            log_line("SCHEDULER",
+                     "Job %d: cache missing on Worker %d; retransferring without charging a retry",
+                     j->id,
+                     p->worker->id);
+            send_assignment(s, j, true);
+        }
+        break;
+    }
     default:
         message->bad = true;
     }
