@@ -9,6 +9,9 @@
 #include <signal.h>
 #include <grp.h>
 #include <sys/wait.h>
+#include <sys/file.h>
+#include <dirent.h>
+#include <time.h>
 #include "common/sha256_stream.h"
 
 #ifdef __linux__
@@ -362,7 +365,7 @@ void run_start(WorkerRuntime* w, Run* run)
             fail_setup(run,"copy executable");
             return;
         }
-        if(!run->program->verified)
+        if(!cache_still_verified(run->program))
         {
             char actual[65];
             if (!sha256_file(program, actual) || strcmp(actual, run->hash))
@@ -370,7 +373,7 @@ void run_start(WorkerRuntime* w, Run* run)
                 request_transfer(w, run, "failed its hash check");
                 return;
             }
-            run->program->verified = true;
+            cache_mark_verified(run->program);
         }
 
     }
@@ -384,6 +387,8 @@ void run_start(WorkerRuntime* w, Run* run)
         fail_setup(run,"open output");
         return;
     }
+    // mark the folder as in use by a live worker; the kernel drops the lock if the worker dies (even SIGKILL)
+    flock(run->output_fd, LOCK_EX|LOCK_NB);
 
     int status[2];
     if(pipe(status)|| fcntl(status[0], F_SETFD, FD_CLOEXEC) || fcntl(status[1], F_SETFD, FD_CLOEXEC))// close the read and write end if sucessfull exec
@@ -744,6 +749,50 @@ void runs_tick(WorkerRuntime *w)
         if (run->reaped && output_sent)
         finish_run(w, run);
     }
+}
+
+// Remove job folders left behind by a worker that was killed (SIGKILL, power loss).
+// A live worker holds a lock on output.log of every job it runs, and the kernel drops that lock when
+// the worker dies. So a folder that is ours, whose output.log is not locked and that has not changed
+// for a minute, belongs to no running job and is safe to delete, even with other workers on this machine.
+void runs_cleanup_stale(WorkerRuntime *w)
+{
+    DIR *dir = opendir("/tmp");
+    if (!dir)
+    return;
+    uid_t me = getuid(), job_user = w->root ? w->job_uid : me;
+    struct dirent *entry;
+    while ((entry = readdir(dir)))
+    {
+        // only our own names: osn_job_<id> or osn_job_<id>_XXXXXX
+        if (strncmp(entry->d_name, "osn_job_", 8) || entry->d_name[8] < '0' || entry->d_name[8] > '9')
+        continue;
+        char path[PATH_MAX], output[PATH_MAX];
+        if (snprintf(path, sizeof(path), "/tmp/%s", entry->d_name) >= (int)sizeof(path) ||
+            snprintf(output, sizeof(output), "%s/output.log", path) >= (int)sizeof(output))
+        continue;
+
+        // a real folder (never a symlink someone planted) that belongs to the worker or its job user
+        struct stat st;
+        if (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_uid != me && st.st_uid != job_user))
+        continue;
+        // changed in the last minute: another worker may be setting it up right now
+        if (time(NULL) - st.st_mtime < 60)
+        continue;
+
+        // still locked: a live worker is running this job
+        int fd = open(output, O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd >= 0)
+        {
+            bool in_use = flock(fd, LOCK_EX|LOCK_NB) != 0;
+            close(fd);
+            if (in_use)
+            continue;
+        }
+        if (remove_tree(path))
+        log_line(w->tag, "Removed stale job folder %s (left by a worker that was killed)", path);
+    }
+    closedir(dir);
 }
 
 void runs_destroy(WorkerRuntime *w)

@@ -277,7 +277,9 @@ int main(int argc, char **argv)
     else
     log_line(w.tag, "WARNING: Worker is not root; jobs run without privilege-dropping or chown. " "Use sudo for isolation.");
 
-    
+    // clean up job folders that a killed worker left in /tmp
+    runs_cleanup_stale(&w);
+
     // keep the cache across connections so we can tell each scheduler what we have
     if (!cache_init(&w)) {
         cache_free(&w);

@@ -22,6 +22,8 @@ typedef struct CacheEntry
     double used;                 //last use, wall-clock seconds, the LRU key
     int references;              //running jobs using it; non-zero = pinned, never evicted
     bool verified;               //content hash already checked since this worker started
+    off_t verified_size;         //file size and modification time when the hash was last checked,
+    struct timespec verified_mtime; //if either changes the file is hashed again
     struct CacheEntry *next;
 } CacheEntry;
 
@@ -90,6 +92,9 @@ void send_heartbeat(WorkerRuntime *w);
 void read_telemetry(Run *run);
 
 void cache_touch(CacheEntry *entry);
+void cache_mark_verified(CacheEntry *entry);
+bool cache_still_verified(CacheEntry *entry);
+void runs_cleanup_stale(WorkerRuntime *w);
 void cache_prune(WorkerRuntime *w);
 void cache_notify(WorkerRuntime *w);
 void cache_forget(WorkerRuntime *w, CacheEntry *entry);

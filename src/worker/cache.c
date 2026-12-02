@@ -197,6 +197,42 @@ void cache_touch(CacheEntry* entry)
     now[1] = now[0];
     entry->used = (double)now[0].tv_sec + (double)now[0].tv_nsec/1e9;
     utimensat(AT_FDCWD,entry->path,now,0);
+    // touching changes the modification time on purpose, so refresh the verified stamp too
+    if(entry->verified)
+    cache_mark_verified(entry);
+}
+
+static struct timespec file_mtime(const struct stat *st)
+{
+    #ifdef __APPLE__
+    return st->st_mtimespec;
+    #else
+    return st->st_mtim;
+    #endif
+}
+
+// The file's hash was just checked: remember its size and modification time at this moment.
+void cache_mark_verified(CacheEntry *entry)
+{
+    struct stat st;
+    entry->verified = !stat(entry->path, &st);
+    if(entry->verified)
+    {
+        entry->verified_size = st.st_size;
+        entry->verified_mtime = file_mtime(&st);
+    }
+}
+
+// Lazy hashing checks a file once. If someone changed it since (size or modification time differ),
+// it must be hashed again before the next job uses it.
+bool cache_still_verified(CacheEntry *entry)
+{
+    struct stat st;
+    if(!entry->verified || stat(entry->path, &st))
+    return false;
+    struct timespec mtime = file_mtime(&st);
+    return st.st_size == entry->verified_size && mtime.tv_sec == entry->verified_mtime.tv_sec &&
+           mtime.tv_nsec == entry->verified_mtime.tv_nsec;
 }
 
 //verify the recived bytes and the write them atomically (tmp file+rename)
