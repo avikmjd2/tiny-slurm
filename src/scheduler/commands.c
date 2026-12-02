@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // Takes the job specification being built and one Job id to add
 static void add_dependency(JobSpec *spec, int id){
@@ -221,6 +223,28 @@ static void submit(Peer *p, int count, char **words) {
         // immediately reject submission and tell user to try again later
         reply(p, "QUEUE_FULL: Job queue is full (capacity 1024). Try again later.");
         goto done;
+    }
+
+    // a path (anything with a '/') must name a real executable file now, at submit time.
+    // otherwise it would fall back to running by PATH and fail later on the worker, inside the
+    // job's own folder, with a confusing message. bare names like "ls" are left to the worker's PATH.
+    if (strchr(spec.command, '/')) {
+        struct stat st;
+        // the file does not exist (or a folder on the way is missing)
+        if (stat(spec.command, &st)) {
+            reply(p, "ERROR: Executable not found: %s", spec.command);
+            goto done;
+        }
+        // a folder, device or other non-regular file cannot be run as a job
+        if (!S_ISREG(st.st_mode)) {
+            reply(p, "ERROR: Not a regular file: %s", spec.command);
+            goto done;
+        }
+        // the file exists but has no execute permission
+        if (access(spec.command, X_OK)) {
+            reply(p, "ERROR: File is not executable: %s (try chmod +x)", spec.command);
+            goto done;
+        }
     }
 
     // read and cache executable binary if it is a file path, or NULL if system command
