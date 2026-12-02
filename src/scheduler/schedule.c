@@ -339,9 +339,14 @@ void scheduling_pass(Scheduler *s){
         // Update the jobs priority, every 10 seconds decrease priority by 1, thus moving waiting job up
         // In FiFo all jobs at 1
         int aging = (int)((now - j->queued_at) / 10);
+        int previous = j->effective_priority; // value from the last pass (0 for a job that was never sorted)
         j->effective_priority = s->priority ? j->spec.priority - aging : 1;
         if(j->effective_priority < 1)
             j->effective_priority = 1;
+        // Log once each time aging moves the job up a level, so the aging is visible in the scheduler log
+        // previous is 0 on the first pass, and a requeued job starts again from its own priority, so neither logs
+        if(s->priority && previous && j->effective_priority < previous)
+            log_line("SCHEDULER", "Job %d aged: priority %d -> %d (waited %ds)", j->id, previous, j->effective_priority, aging * 10);
         ordered[i++] = j;
     }
 

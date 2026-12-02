@@ -42,6 +42,8 @@ typedef struct Run
     uint64_t ram, peak_ram, faults, cpu_ms;
     struct rusage usage;
     double memory_checked;
+    rlim_t nproc_limit; // the process limit the job was started with
+    bool nproc_hit;     // the job failed while its user was at that limit (a fork bomb)
     struct Run *next;
 } Run;
 

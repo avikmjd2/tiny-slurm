@@ -130,6 +130,34 @@ static rlim_t user_task_count(uid_t uid)
     return count;
 }
 
+// Is the job's user still at its process limit? Counting /proc can miss processes the kernel counts
+// (other namespaces, e.g. on WSL), so ask the kernel instead: a probe runs as the job's user with the
+// job's limit and tries one more fork. It fails with EAGAIN exactly when the job's fork would have.
+static bool at_process_limit(WorkerRuntime *w, Run *run)
+{
+    pid_t probe = fork();
+    if (probe < 0)
+        return false;
+    if (!probe)
+    {
+        if (w->root && (setgroups(0, NULL) || setgid(w->job_gid) || setuid(w->job_uid)))
+            _exit(2);
+        struct rlimit limit = {.rlim_cur = run->nproc_limit, .rlim_max = run->nproc_limit};
+        if (setrlimit(RLIMIT_NPROC, &limit))
+            _exit(2);
+        pid_t extra = fork();
+        if (extra < 0)
+            _exit(errno == EAGAIN ? 1 : 2);
+        if (!extra)
+            _exit(0);
+        waitpid(extra, NULL, 0);
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(probe, &status, 0) < 0 && errno == EINTR);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 1;
+}
+
 static rlim_t job_nproc_limit(WorkerRuntime *w)
 {
     return w->root ? JOB_NPROC_LIMIT : user_task_count(getuid()) + JOB_NPROC_LIMIT;
@@ -365,6 +393,11 @@ void run_start(WorkerRuntime* w, Run* run)
     }
 
     rlim_t nproc = job_nproc_limit(w);
+    // the child can't raise its limit above what the worker inherited, so remember the value it really gets
+    struct rlimit inherited;
+    if (!getrlimit(RLIMIT_NPROC, &inherited) && inherited.rlim_max != RLIM_INFINITY && nproc > inherited.rlim_max)
+    nproc = inherited.rlim_max;
+    run->nproc_limit = nproc;
     pid_t child = fork();
 
     if(child<0)
@@ -534,6 +567,8 @@ static void diagnosis(Run *run, char *out, size_t size, bool *success)
         *success = code == 0;
         if (!code)
             snprintf(out, size, "Completed successfully (exit code 0)");
+        else if (run->nproc_hit)
+            snprintf(out, size, "Resources exceeded: process limit reached (exited with code %d)", code);
         else
             snprintf(out, size, "Exited with code %d%s", code,
                      code == 127 ? " (command not found or could not be started)"
@@ -649,6 +684,13 @@ void runs_tick(WorkerRuntime *w)
             if(done==run->pid)
             {
                 run->reaped = true;
+
+                // A job that failed while its user was at the process limit ran out of processes (a fork bomb).
+                // Check before the group is killed: the job's children still hold their slots at this moment.
+                bool failed = !WIFEXITED(run->exit_status) || WEXITSTATUS(run->exit_status) != 0;
+                if (failed && run->stopping == STOP_NONE && run->nproc_limit)
+                run->nproc_hit = at_process_limit(w, run);
+
                 kill(-run->pid,SIGKILL);
 
                 uint64_t peak = (uint64_t)run->usage.ru_maxrss;
