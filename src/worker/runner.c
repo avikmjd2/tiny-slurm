@@ -435,7 +435,10 @@ void run_start(WorkerRuntime* w, Run* run)
         reason[got] = 0;
         int wait_status = 0;
         while (waitpid(child, &wait_status, 0)<0 && errno==EINTR);
-        snprintf(run->error, sizeof(run->error), "Job could not start: %s", reason);
+        // snprintf(run->error, sizeof(run->error), "Job could not start: %s", reason);
+                // the child exits 127 when exec fails and 126 when job setup fails; report the code like any other exit
+        int code = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 127;
+        snprintf(run->error, sizeof(run->error), "Exited with code %d (%s: %s)", code, code == 127 ? "command not found or could not be started" : "job setup failed", reason);
         run->reaped = true;
         run->exit_status = wait_status;
         log_line(w->tag, "Job %d failed to start: %s", run->id, reason);
