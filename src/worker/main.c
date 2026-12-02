@@ -149,6 +149,18 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
                 run->exit_status = 126 << 8;
                 return;
             }
+            // if the scheduler thought we had it cached, make sure the file is actually on disk and readable
+            if (!program || access(program->path, R_OK)) {
+                // tell the scheduler it is missing so it resends the full binary without counting a failure
+                Buffer b = {0};
+                put_u32(&b, id);
+                put_u32(&b, generation);
+                put_text(&b, hash);
+                connection_send(&w->connection, M_CACHE_MISS, &b);
+                buffer_free(&b);
+                log_line(w->tag, "Job %d: cached executable missing; requesting full transfer", id);
+                return;
+            }
             // remember which cached executable belongs to this run
             run->program = program;
         }
@@ -156,17 +168,21 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
         run_start(w, run);
         return;
     }
-    // scheduler is asking us to cancel a particular execution of a job
-    if (type == M_CANCEL) {
+    // scheduler is asking us to stop a running job (cancel, preempt for urgent work, or migrate)
+    if (type == M_CANCEL || type == M_PREEMPT || type == M_MIGRATE) {
         int id = (int)get_u32(message), generation = (int)get_u32(message);
         // ignore broken requests instead of stopping anything with incomplete details
         if (!buffer_done(message))
             return;
-        // only look for an existing execution, dont create one for a cancel request
+        // only look for an existing execution, dont create one for a stop request
         Run *run = run_find(w, id, generation, false);
-        // if this is an old execution we no longer have, there is nothing to stop
+        // pass the exact stop reason so run_stop picks the right signal (SIGKILL vs SIGTERM grace period)
         if (run)
-            run_stop(w, run, STOP_CANCEL);
+            run_stop(w,
+                     run,
+                     type == M_CANCEL    ? STOP_CANCEL
+                     : type == M_PREEMPT ? STOP_PREEMPT
+                                         : STOP_MIGRATE);
         return;
     }
     // this receiver doesnt handle any other message type yet, so reject it
