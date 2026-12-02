@@ -135,7 +135,9 @@ static bool preferred(Scheduler *s, Worker *a, Worker *b, Job *j, const char **r
         return has_binary_a;
     }
 
-    if(a->cpu != b->cpu){
+    // loads within 5 percentage points count as equal: a live reading always differs a little,
+    // so without this the "fewer running jobs" rule below would almost never be reached
+    if(a->cpu - b->cpu >= 5.0 || b->cpu - a->cpu >= 5.0){
         *reason = "lower CPU load";
         return a->cpu < b->cpu;
     }

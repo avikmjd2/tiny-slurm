@@ -129,14 +129,64 @@ void read_telemetry(Run* run)
 
 }
 
+#ifdef __linux__
+// Whole machine CPU busy percentage since the previous call, read from /proc/stat.
+// Returns -1 when it can't tell yet (first call, or the file can't be read).
+static double cpu_busy_percent()
+{
+    static unsigned long long last_total, last_idle;
+    static bool have_last;
+    FILE* file = fopen("/proc/stat","r");
+    if(!file) return -1;
+
+    // first line: cpu user nice system idle iowait irq softirq steal (in clock ticks, all CPUs together)
+    unsigned long long user, nice, system, idle, iowait, irq, softirq, steal;
+    int got = fscanf(file, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &system, &idle, &iowait, &irq, &softirq, &steal);
+    fclose(file);
+    if(got!=8) return -1;
+
+    unsigned long long total = user + nice + system + idle + iowait + irq + softirq + steal;
+    unsigned long long idle_all = idle + iowait; // waiting for disk counts as idle: the CPU itself is free
+    double busy =-1;
+    if (have_last && total > last_total && idle_all >= last_idle)
+    {
+        unsigned long long elapsed = total - last_total, rested = idle_all - last_idle;
+        busy = rested >= elapsed ? 0 : 100.0 * (double)(elapsed-rested) / (double)elapsed;
+    }
+    last_total = total;
+    last_idle = idle_all;
+    have_last = true;
+    return busy;
+}
+#endif
+
+
 void send_heartbeat(WorkerRuntime *w)
 {
-    double load = 0;
-    //get the average number of processes thatw ere running in the last 1 min
-    if(getloadavg(&load,1)<1)
-    load = 0;
+    // double load = 0;
+    // //get the average number of processes thatw ere running in the last 1 min
+    // if(getloadavg(&load,1)<1)
+    // load = 0;
 
-    double cpu = load/(double)physical_cores() * 100;
+    // double cpu = load/(double)physical_cores() * 100;
+
+    static double smoothed = -1;
+    double cpu = -1;
+    #ifdef __linux__
+    double sample = cpu_busy_percent();
+    if (sample >= 0)
+    cpu = smoothed = smoothed < 0 ? sample : 0.5 * sample + 0.5 * smoothed;
+    #endif
+
+    // first heartbeat, macOS, or /proc/stat unreadable: the 1-minute load average as before
+    if (cpu < 0)
+    {
+        double load = 0;
+        if(getloadavg(&load,1)<1)
+        load = 0;
+        cpu = load/(double)physical_cores() * 100;
+    }
+
     if(cpu>100)
     cpu = 100;
     if(cpu<0)
