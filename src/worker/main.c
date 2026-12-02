@@ -169,6 +169,10 @@ void worker_message(void *context, uint32_t type, Buffer *message) {
             }
             // if the scheduler thought we had it cached, make sure the file is actually on disk and readable
             if (!program || access(program->path, R_OK)) {
+            // drop the stale entry so it no longer counts toward the cache size
+                if (program)
+                cache_forget(w, program);
+
                 // tell the scheduler it is missing so it resends the full binary without counting a failure
                 Buffer b = {0};
                 put_u32(&b, id);
