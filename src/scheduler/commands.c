@@ -1,4 +1,5 @@
 #include "scheduler/scheduler.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -294,113 +295,137 @@ done:
     free(spec.dependencies);
 }
 
-// display cluster worker status including resource capacity and utilization
-static void nodes(Peer *p) {
-    // print table header with columns matching the specification
-    // %% escapes to a single '%' in printf
-    reply(p,
-          "--- Cluster Status ---\nID  Status  Cores (Free/Total)  RAM MB (Free/Total)  GPU "
-          "(Free/Total)  Jobs  CPU%%");
-
-    // iterate through all registered workers in the scheduler's linked list
-    for (Worker *w = p->scheduler->workers; w; w = w->next) {
-        // skip workers that finished draining and already disconnected
-        if (w->departed)
-            continue;
-        // variables to receive current resource usage from running jobs
-        int cores, ram, gpu, jobs;
-
-        // derive live allocated resources across all jobs running on this worker
-        // free resources are calculated dynamically to prevent drift
-        worker_usage(p->scheduler, w, &cores, &ram, &gpu, &jobs);
-
-        // format and send one line per worker:
-        // w->id: worker integer id (starts at 1001)
-        // worker_state_name: string representation of state (ALIVE, SUSPECTED, etc.)
-        // free/total cores, ram, gpu
-        // jobs: count of active running jobs
-        // w->cpu: CPU load percentage reported in worker heartbeat
-        reply(p,
-              "%d  %s  %d/%d  %d/%d  %d/%d  %d  %.1f%%",
-              w->id,
-              worker_state_name(w->state),
-              w->cores - cores,
-              w->cores,
-              w->ram - ram,
-              w->ram,
-              w->gpu - gpu,
-              w->gpu,
-              jobs,
-              w->cpu);
-    }
+// format one piece of text and tack it onto a growing Buffer so a whole table goes out as one message
+static void appendf(Buffer *b, const char *format, ...) __attribute__((format(printf, 2, 3)));
+static void appendf(Buffer *b, const char *format, ...) {
+    char text[2048];
+    // grab all the printf-style extra arguments after format
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    // only append the bytes actually written (capped to buffer size if truncated)
+    if (n > 0)
+        buffer_append(b, text, (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1);
 }
 
-// display full diagnostic and telemetry details for a specific job
-static void status(Peer *p, Job *j) {
-    // buffer to format which worker currently hosts this job
-    char assigned[64];
+// finish the built-up text with '\0', send it as a single M_RESPONSE frame, and free the buffer
+static void send_reply(Peer *p, Buffer *b) {
+    // append NUL terminator so connection_text can read b->data as a normal C string
+    buffer_append(b, "", 1);
+    connection_text(&p->connection, M_RESPONSE, (char *)b->data);
+    buffer_free(b);
+}
 
-    // check if job has been assigned to a worker node
+// build and send the aligned cluster node table as one single response
+static void nodes(Peer *p) {
+    Buffer b = {0};
+    // table header with padded column widths matching the spec
+    appendf(&b,
+            "--- Cluster Status ---\n%-6s %-10s %-20s %-20s %-18s %-5s %s\n",
+            "ID",
+            "Status",
+            "Cores (Free/Total)",
+            "RAM MB (Free/Total)",
+            "GPU (Free/Total)",
+            "Jobs",
+            "CPU");
+    // count how many workers exist so we can sort them oldest-first (ID order: 1001, 1002, ...)
+    size_t count = 0;
+    for (Worker *w = p->scheduler->workers; w; w = w->next)
+        count++;
+    // workers are prepended newest-first on registration, so fill the array backwards to flip the order
+    Worker **list = xcalloc(count ? count : 1, sizeof(*list));
+    size_t n = count;
+    for (Worker *w = p->scheduler->workers; w; w = w->next)
+        list[--n] = w;
+    for (size_t i = 0; i < count; i++) {
+        Worker *w = list[i];
+        // hide workers that finished draining and already disconnected
+        if (w->departed)
+            continue;
+        int cores, ram, gpu, jobs;
+        // derive used resources from currently RUNNING jobs so free counts never drift
+        worker_usage(p->scheduler, w, &cores, &ram, &gpu, &jobs);
+        // pre-format "free / total" strings so %-20s / %-18s pads the whole column cleanly
+        char c[32], r[32], g[32];
+        snprintf(c, sizeof(c), "%d / %d", w->cores - cores, w->cores);
+        snprintf(r, sizeof(r), "%d / %d", w->ram - ram, w->ram);
+        snprintf(g, sizeof(g), "%d / %d", w->gpu - gpu, w->gpu);
+        appendf(&b,
+                "%-6d %-10s %-20s %-20s %-18s %-5d %.0f%%\n",
+                w->id,
+                worker_state_name(w->state),
+                c,
+                r,
+                g,
+                jobs,
+                w->cpu);
+    }
+    free(list);
+    // closing footer line, then ship the whole table in one M_RESPONSE
+    appendf(&b, "----------------------");
+    send_reply(p, &b);
+}
+
+// build and send all status, telemetry, checkpoint, and dependency details for one job as a single response
+static void status(Peer *p, Job *j) {
+    // format which worker runs/ran this job (or "None" if still waiting in queue)
+    char assigned[64];
     if (j->worker)
-        // format worker id (e.g. "Worker 1001")
         snprintf(assigned, sizeof(assigned), "Worker %d", j->worker->id);
     else
-        // display "None" if job is still QUEUED or WAITING
         snprintf(assigned, sizeof(assigned), "None");
-
-    // send primary multiline status block:
-    // - basic metadata: ID, state, user, command, assigned node
-    // - requested resources: cores, ram, gpu, time limit, priority
-    // - attempt count out of MAX_ATTEMPTS (retry limit)
-    // - memory telemetry: current RAM and peak RAM converted from bytes to MB
-    // - performance stats: page faults and CPU execution time in seconds
-    // - scheduling attributes: group ID and preemption flag
-    // - diagnosis: failure explanation or "None"
-    reply(p,
-          "Job %d [%s]\n  User: %s\n  Command: %s\n  Assigned to: %s\n  Resources: %d cores, %dMB "
-          "RAM, %d GPU; time %ds; priority %d\n  Attempt: %d/%d\n  Current RAM: %.2fMB / %dMB "
-          "Limit\n  Peak RAM: %.2fMB\n  Page Faults: %llu\n  CPU Time: %.3fs\n  Group: %d; "
-          "Preemptible: %s\n  Diagnosis: %s",
-          j->id,
-          job_state_name(j->state),
-          j->user,
-          j->spec.command,
-          assigned,
-          j->spec.cores,
-          j->spec.ram,
-          j->spec.gpu,
-          j->spec.seconds,
-          j->spec.priority,
-          j->attempts,
-          MAX_ATTEMPTS,
-          j->ram / 1048576.0,
-          j->spec.ram,
-          j->peak_ram / 1048576.0,
-          (unsigned long long)j->faults,
-          j->cpu_ms / 1000.0,
-          j->spec.group,
-          j->spec.preemptible ? "yes" : "no",
-          *j->diagnosis ? j->diagnosis : "None");
-
-    // report checkpoint status if this job has saved any checkpoints
+    Buffer b = {0};
+    // basic job header: ID, current state, owner username, and command
+    appendf(&b, "Job %d [%s]\n  User: %s\n  Command: %s\n", j->id, job_state_name(j->state),
+            j->user, j->spec.command);
+    // requested resources, timeout, priority, and fault retry count out of MAX_ATTEMPTS
+    appendf(&b,
+            "  Resources: %d cores, %dMB RAM, %d GPU; time %ds; priority %d\n  Attempt: %d/%d\n",
+            j->spec.cores,
+            j->spec.ram,
+            j->spec.gpu,
+            j->spec.seconds,
+            j->spec.priority,
+            j->attempts,
+            MAX_ATTEMPTS);
+    // only show live Current RAM while the job is actively running (finished jobs just show Peak RAM)
+    if (j->state == RUNNING)
+        appendf(&b, "  - Current RAM: %.1fMB / %dMB Limit\n", j->ram / 1048576.0, j->spec.ram);
+    // memory & CPU telemetry reported by worker heartbeats (bytes -> MB, ms -> seconds)
+    appendf(&b,
+            "  - Peak RAM: %.1fMB\n  - Page Faults: %llu\n  - CPU Time: %.1fs\n",
+            j->peak_ram / 1048576.0,
+            (unsigned long long)j->faults,
+            j->cpu_ms / 1000.0);
+    // scheduling flags (group tag, preemptible) and failure/cancel diagnosis
+    appendf(&b,
+            "  Group: %d; Preemptible: %s\n  Diagnosis: %s\n",
+            j->spec.group,
+            j->spec.preemptible ? "yes" : "no",
+            *j->diagnosis ? j->diagnosis : "None");
+    // show latest saved checkpoint number, size, and how many seconds old it is
     if (j->checkpoint_number)
-        // print checkpoint sequence number, data size in bytes, and age in seconds
-        reply(p,
-              "  Checkpoint: #%u, %zu bytes, age %.1fs",
-              j->checkpoint_number,
-              j->checkpoint.len,
-              monotime() - j->checkpoint_at);
+        appendf(&b,
+                "  Checkpoint: #%u, %zu bytes, age %.1fs\n",
+                j->checkpoint_number,
+                j->checkpoint.len,
+                monotime() - j->checkpoint_at);
     else
-        // print "Checkpoint: None" if no checkpoint was created
-        reply(p, "  Checkpoint: None");
-
-    // list job dependencies if the job depends on other jobs
+        appendf(&b, "  Checkpoint: None\n");
+    // if this job depends on others, list each dependency ID alongside its current state
     if (j->spec.dependency_count) {
-        reply(p, "  Dependencies:");
-        // loop through each prerequisite job ID in the dependency list
-        for (size_t i = 0; i < j->spec.dependency_count; i++)
-            reply(p, "    Job %d", j->spec.dependencies[i]);
+        appendf(&b, "  Depends on:");
+        for (size_t i = 0; i < j->spec.dependency_count; i++) {
+            Job *d = find_job(p->scheduler, j->spec.dependencies[i]);
+            appendf(&b, " %d(%s)", j->spec.dependencies[i], d ? job_state_name(d->state) : "?");
+        }
+        appendf(&b, "\n");
     }
+    // closing line showing worker assignment, then send everything together in one M_RESPONSE
+    appendf(&b, "[Job %d] Assigned to: %s", j->id, assigned);
+    send_reply(p, &b);
 }
 
 // stream buffered job output and optionally follow live log updates
